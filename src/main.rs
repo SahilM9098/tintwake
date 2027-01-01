@@ -8,7 +8,9 @@ use picker::Pick;
 mod layers;
 mod paint;
 mod project;
+mod scrub;
 mod selection;
+use scrub::Change;
 mod studio;
 mod type_tool;
 use image::{GrayImage, Luma, Rgba};
@@ -202,7 +204,7 @@ struct Editor {
     size: [u32; 2],
     linked: bool,
     compare: bool,
-    dragging_slider: bool,
+    scrub: Option<scrub::Scrub>,
     dialog: Option<Dialog>,
     allow_close: bool,
     job: Option<(&'static str, mpsc::Receiver<TaskResult>)>,
@@ -266,7 +268,7 @@ impl Editor {
             size: [1, 1],
             linked: true,
             compare: false,
-            dragging_slider: false,
+            scrub: None,
             dialog,
             allow_close: false,
             job: None,
@@ -917,7 +919,7 @@ impl eframe::App for Editor {
             }
         }
         let available = self.job.is_none() && self.dialog.is_none();
-        if available && !was_busy {
+        if available && !was_busy && !slider_active(ctx) {
             if let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
             {
@@ -949,7 +951,7 @@ impl eframe::App for Editor {
                     ui,
                     Rect::from_min_max(panel.min, pos2(panel.right(), split)),
                 );
-                self.refresh_photo(ctx);
+                self.update_preview(ctx);
                 self.workspace(ui, work);
                 if let Some((msg, start)) = &self.notice {
                     if start.elapsed() < Duration::from_secs(4) {
@@ -981,6 +983,7 @@ impl eframe::App for Editor {
                 }
             });
         self.dialogs(ctx);
+        end_slider_frame(ctx);
     }
 }
 

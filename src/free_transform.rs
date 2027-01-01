@@ -24,6 +24,14 @@ fn offset(v: [i32; 2]) -> Vec2 {
 }
 
 impl Free {
+    pub fn rescaled(mut self, scale: f32) -> Self {
+        self.bounds = Rect::from_min_max(
+            (self.bounds.min.to_vec2() * scale).to_pos2(),
+            (self.bounds.max.to_vec2() * scale).to_pos2(),
+        );
+        self.shift = self.shift.map(|v| (v as f32 * scale).round() as i32);
+        self
+    }
     pub fn apply(self, stack: &mut Stack, values: [i16; 2]) {
         if values == [100, 0] {
             stack.translate(self.shift);
@@ -72,6 +80,7 @@ impl Editor {
             ui,
             "Drag inside to move, use a handle to scale, or drag the circle to rotate. Shift snaps to 15°.",
         );
+        let original = self.studio.transform;
         slider(ui, "Scale (%)", &mut self.studio.transform[0], 1, 300, 100);
         slider(
             ui,
@@ -81,6 +90,9 @@ impl Editor {
             180,
             0,
         );
+        if original != self.studio.transform {
+            self.set_change(ui.ctx(), Change::Transform(self.studio.transform));
+        }
         if let Some(free) = &mut self.arrange.free {
             ui.horizontal(|ui| {
                 for (axis, label) in ["ΔX", "ΔY"].iter().enumerate() {

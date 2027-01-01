@@ -6,14 +6,14 @@ A desktop image editor for Linux, written in Rust. Combine images, paint on tran
 
 ## Try it
 
-Launch Tintwake to explore a four-layer sample. Double-click the title with the Move tool, or click the eye beside **Foreground shade** to compare the lighting. Press **Ctrl+N** to start a white or transparent canvas. Open an image with **Ctrl+O** or drop it onto the window.
+Launch Tintwake to explore a four-layer sample. Click the title or the smaller **Series label** with the Move tool. Click its dotted border to edit the words, drag the border to reposition the line, or pull a handle to resize it. Click the eye beside **Foreground shade** to compare the lighting. Press **Ctrl+N** to start a white or transparent canvas. Open an image with **Ctrl+O** or drop it onto the window.
 
 - **Compose** with 12 blend modes, layer masks, opacity, position, scale, rotation, flips, editable text, and layer reordering. The picture icon beside Layers imports an image into the current project. The plus button creates a transparent layer.
 - **Type** directly on the image with **T**. Click existing text to edit it. Search **Typeface** for a family or style. Drag the dotted border to move the line or one of its eight handles to resize. Press Enter to apply or Esc to cancel. Text already flattened into an image is part of its pixels.
 - **Select** with a rectangular or elliptical marquee, freehand lasso, or magic wand. Use Shift to add, Alt to subtract or both to intersect. The wand starts with connected colors at tolerance 8. Lower the tolerance to isolate similar shades or disable contiguous mode to match across the image. Adjust tolerance and feathering after the click to refine it. Undo and Redo include selections. Convert the selection into a mask with the half-circle button. In mask mode the brush hides pixels and the eraser reveals them.
 - **Paint** with adjustable size, hardness and opacity. Use the eyedropper, flood fill, two-color gradient and shape tools. Size follows pressure when the input backend supplies it. The two overlapping color swatches swap the foreground and background.
 - **Retouch** with the clone stamp or healing brush. Click to sample, paint over the target, and Alt-click to pick a new source. Try this on a blank top layer. The tools sample the composite before global adjustments. The healing brush offsets sampled color using the local source and target tones.
-- **Adjust** exposure, contrast, highlights, shadows, saturation, warmth, tint, vignette, and a three-point tone curve. Inspect the RGB histogram and hold Space to compare with the initial image. Double-click a slider to reset it.
+- **Adjust** exposure, contrast, highlights, shadows, saturation, warmth, tint, vignette, and a three-point tone curve. Inspect the RGB histogram and hold Space to compare with the initial image. Double-click a slider to reset it. Keep holding the mouse button to adjust the same slider as you move across other panels. Tone, layer opacity, effects and transform sliders use a reduced preview during drags. Releasing the mouse restores full-resolution processing. Each tone, opacity or effect drag adds at most one Undo step.
 
 ## Moving and organizing layers
 

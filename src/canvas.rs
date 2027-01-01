@@ -453,6 +453,13 @@ impl Editor {
     }
     fn paint_photo(&mut self, p: &Painter, img: Rect) {
         let ctx = p.ctx();
+        if !self.compare
+            && let Some(live) = &self.scrub
+        {
+            let tex = live.texture.as_ref().unwrap_or(&self.preview.texture);
+            p.image(tex.id(), img, UV, Color32::WHITE);
+            return;
+        }
         let (source, grade) = if self.compare {
             (&self.doc.original, Grade::default())
         } else {

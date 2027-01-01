@@ -8,7 +8,6 @@ struct Draft {
 pub struct Studio {
     pub edit_type: bool,
     pub effects_tab: Option<usize>,
-    pub effects_sliding: bool,
     draft: Option<Draft>,
     pub name: String,
     pub new_size: [u32; 2],
@@ -33,7 +32,6 @@ pub struct Studio {
     pub clipboard: Option<Arc<RgbaImage>>,
     thumbs: Vec<(std::sync::Weak<RgbaImage>, TextureHandle)>,
     cached: u64,
-    sliding: bool,
 }
 impl Default for Studio {
     fn default() -> Self {
@@ -41,7 +39,6 @@ impl Default for Studio {
             name: String::new(),
             edit_type: false,
             effects_tab: None,
-            effects_sliding: false,
             draft: None,
             new_size: [1920, 1080],
             transparent: true,
@@ -65,8 +62,73 @@ impl Default for Studio {
             clipboard: None,
             thumbs: vec![],
             cached: u64::MAX,
-            sliding: false,
         }
+    }
+}
+
+const SERIES: &str = "F I E L D   N O T E S      /      0 1";
+const MINT: [u8; 3] = [124, 246, 201];
+
+fn sample_text(
+    name: &str,
+    text: &str,
+    size: i16,
+    color: [u8; 3],
+    at: [u32; 2],
+    dims: (u32, u32),
+) -> Layer {
+    let (w, h) = dims;
+    let [x, y] = at;
+    let mut data = RgbaImage::new(w, h);
+    let glyphs = engine::caption(text, size as f32, color).expect("bundled sample type");
+    imageops::overlay(&mut data, &glyphs, i64::from(x), i64::from(y));
+    let mut layer = Layer::new(name, Arc::new(data));
+    layer.props.lettering = Some(layers::TypeInfo {
+        text: text.into(),
+        font: fonts::default_name(),
+        size,
+        color,
+        center: [
+            (x as f32 + glyphs.width() as f32 * 0.5) / w as f32,
+            (y as f32 + glyphs.height() as f32 * 0.5) / h as f32,
+        ],
+    });
+    layer
+}
+
+fn series_label(dims: (u32, u32)) -> Layer {
+    // The rule is made of editable em dashes so it travels with the text.
+    sample_text(
+        "Series label",
+        &format!("———   {SERIES}"),
+        30,
+        MINT,
+        [85, 756],
+        dims,
+    )
+}
+
+fn legacy_series_pixels() -> RgbaImage {
+    let mut tag = RgbaImage::new(1536, 1024);
+    for y in 765..769 {
+        for x in 85..153 {
+            tag[(x, y)] = Rgba([124, 246, 201, 255]);
+        }
+    }
+    let text = engine::caption(SERIES, 30., MINT).expect("bundled sample type");
+    imageops::overlay(&mut tag, &text, 172, 756);
+    tag
+}
+
+/// Restore missing type metadata only for the exact old bundled plane.
+/// Preserve all original pixels, masks, offsets and effects on load.
+pub fn restore_sample_type(layer: &mut Layer) {
+    if layer.props.lettering.is_none()
+        && layer.props.name == "Series label"
+        && layer.data.dimensions() == (1536, 1024)
+        && *layer.data == legacy_series_pixels()
+    {
+        layer.props.lettering = series_label(layer.data.dimensions()).props.lettering;
     }
 }
 
@@ -82,34 +144,15 @@ pub fn demo() -> Document {
         Rgba([8, 21, 33, a])
     });
     stack.insert(Layer::new("Foreground shade", Arc::new(tint)));
-    let mut tag = RgbaImage::new(w, h);
-    let mint = [124, 246, 201];
-    for y in 765..769 {
-        for x in 85..153 {
-            tag[(x, y)] = Rgba([mint[0], mint[1], mint[2], 255]);
-        }
-    }
-    if let Some(k) = engine::caption("F I E L D   N O T E S      /      0 1", 30., mint) {
-        imageops::overlay(&mut tag, &k, 172, 756);
-    }
-    stack.insert(Layer::new("Series label", Arc::new(tag)));
-    let mut title = RgbaImage::new(w, h);
-    let mut lettering = None;
-    if let Some(k) = engine::caption("ALPENGLOW", 157., [255; 3]) {
-        imageops::overlay(&mut title, &k, 80, 813);
-        lettering = Some(layers::TypeInfo {
-            font: fonts::default_name(),
-            text: "ALPENGLOW".into(),
-            color: [255; 3],
-            size: 157,
-            center: [
-                (80. + k.width() as f32 * 0.5) / w as f32,
-                (813. + k.height() as f32 * 0.5) / h as f32,
-            ],
-        });
-    }
-    stack.insert(Layer::new("Alpenglow", Arc::new(title)));
-    stack.selected_mut().props.lettering = lettering;
+    stack.insert(series_label((w, h)));
+    stack.insert(sample_text(
+        "Alpenglow",
+        "ALPENGLOW",
+        157,
+        [255; 3],
+        [80, 813],
+        (w, h),
+    ));
     let mut doc = Document::from_stack(stack, Grade::default(), Some("Alpenglow (sample)".into()));
     doc.original = doc.stack().layers[0].data.clone();
     doc
@@ -451,7 +494,10 @@ impl Editor {
         )));
         let mut props = self.doc.stack().selected().props.clone();
         let old = props.clone();
-        let mut sliding = false;
+        if let Some(Change::Opacity(v)) = self.live_change() {
+            props.opacity = v;
+        }
+        let prior_opacity = props.opacity;
         settings.horizontal(|ui| {
             ComboBox::from_id_salt("blend")
                 .width(108.)
@@ -463,16 +509,16 @@ impl Editor {
                 });
             ui.vertical(|ui| {
                 ui.set_width((r.width() - 156.).max(94.));
-                sliding = slider(ui, "Opacity", &mut props.opacity, 0, 100, 100)
-                    .is_pointer_button_down_on();
+                slider(ui, "Opacity", &mut props.opacity, 0, 100, 100);
             });
         });
-        if props.mode != old.mode || props.opacity != old.opacity {
+        if props.mode != old.mode {
             let mut stack = self.doc.stack().clone();
             stack.selected_mut().props = props;
-            self.doc.commit(stack, "Blending", self.studio.sliding);
+            self.doc.commit(stack, "Blending", false);
+        } else if props.opacity != prior_opacity {
+            self.set_change(ui.ctx(), Change::Opacity(props.opacity));
         }
-        self.studio.sliding = sliding;
         let stack = self.doc.stack();
         if self.studio.cached != self.doc.current().id {
             let old = std::mem::take(&mut self.studio.thumbs);
@@ -833,5 +879,38 @@ impl Editor {
         };
         self.doc.commit(stack, name, false);
         ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_untouched_legacy_sample_gets_type_metadata() {
+        let mut original = Layer::new("Series label", Arc::new(legacy_series_pixels()));
+        original.props.offset = [9, 16];
+        let mut painted = original.clone();
+        Arc::make_mut(&mut painted.data)[(12, 15)] = Rgba([255; 4]);
+        let stored = original.data.clone();
+        restore_sample_type(&mut original);
+        restore_sample_type(&mut painted);
+        assert!(original.props.lettering.is_some());
+        assert!(Arc::ptr_eq(&stored, &original.data));
+        assert_eq!(original.props.offset, [9, 16]);
+        assert!(painted.props.lettering.is_none());
+    }
+    #[test]
+    fn sample_label_and_title_have_editable_text_bounds() {
+        let doc = demo();
+        let mut arrange = arrange::Arrange::default();
+        let mut stack = doc.stack().clone();
+        for index in [2, 3] {
+            stack.select_one(index);
+            let info = stack.selected().props.lettering.as_ref().unwrap();
+            let bounds = arrange.bounds(&stack).unwrap();
+            let (w, h) = stack.dims();
+            assert!((info.center[0] * w as f32 - bounds.center().x).abs() < 1.);
+            assert!((info.center[1] * h as f32 - bounds.center().y).abs() < 1.);
+        }
     }
 }

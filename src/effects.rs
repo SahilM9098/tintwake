@@ -44,6 +44,13 @@ impl Default for Effects {
     }
 }
 impl Effects {
+    pub fn rescaled(mut self, scale: f32) -> Self {
+        self.offset = self.offset.map(|v| (v as f32 * scale).round() as i16);
+        for style in &mut self.styles {
+            style.size = (style.size as f32 * scale).round().max(1.) as i16;
+        }
+        self
+    }
     pub fn enabled(&self) -> bool {
         self.styles.iter().any(|s| s.enabled && s.opacity > 0)
     }
@@ -198,6 +205,9 @@ impl Layer {
 impl Editor {
     pub fn effect_options(&mut self, ui: &mut Ui, index: usize) {
         let mut fx = self.doc.stack().selected().props.effects;
+        if let Some(Change::Effects(value)) = self.live_change() {
+            fx = value;
+        }
         let old = fx;
         ui.horizontal(|ui| {
             if ui.button("‹  Move").clicked() {
@@ -230,17 +240,15 @@ impl Editor {
             );
             ui.color_edit_button_srgb(&mut style.color);
         });
-        let mut dragging = false;
-        dragging |= slider(
+        slider(
             ui,
             "Opacity (%)",
             &mut style.opacity,
             0,
             100,
             [75, 100, 85][index],
-        )
-        .is_pointer_button_down_on();
-        dragging |= slider(
+        );
+        slider(
             ui,
             if index == 1 {
                 "Width (px)"
@@ -251,12 +259,10 @@ impl Editor {
             1,
             64,
             [9, 3, 12][index],
-        )
-        .is_pointer_button_down_on();
+        );
         if index == 0 {
             for (a, name) in ["Offset X", "Offset Y"].into_iter().enumerate() {
-                dragging |= slider(ui, name, &mut fx.offset[a], -128, 128, [7, 9][a])
-                    .is_pointer_button_down_on();
+                slider(ui, name, &mut fx.offset[a], -128, 128, [7, 9][a]);
             }
         }
         if style.enabled == old.styles[index].enabled && fx != old {
@@ -271,12 +277,8 @@ impl Editor {
             fx = Effects::default();
         }
         if old != fx && self.writable() {
-            let mut stack = self.doc.stack().clone();
-            stack.selected_mut().props.effects = fx;
-            self.doc
-                .commit(stack, "Layer effects", self.studio.effects_sliding);
+            self.set_change(ui.ctx(), Change::Effects(fx));
         }
-        self.studio.effects_sliding = dragging;
     }
 }
 

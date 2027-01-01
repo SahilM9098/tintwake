@@ -186,19 +186,98 @@ pub fn divider(ui: &mut Ui) {
     line(ui.painter(), r.left_center(), r.right_center());
 }
 
-pub fn slider(ui: &mut Ui, title: &str, v: &mut i16, min: i16, max: i16, default: i16) -> Response {
-    let (id, r) = ui.allocate_space(vec2(ui.available_width(), 39.));
+// A pointer owns the track it pressed until release, independent of hover,
+// scroll areas, or which panel is currently under the pointer.
+#[derive(Clone, Copy)]
+struct SliderGrab {
+    id: Id,
+    track: Rect,
+}
+fn grab_key(ctx: &Context) -> Id {
+    Id::new(("slider grab", ctx.viewport_id()))
+}
+fn slider_grab(ctx: &Context) -> Option<SliderGrab> {
+    let key = grab_key(ctx);
+    ctx.data(|d| d.get_temp(key))
+}
+pub fn slider_active(ctx: &Context) -> bool {
+    slider_grab(ctx).is_some() && ctx.input(|i| i.pointer.primary_down() && i.focused)
+}
+pub fn end_slider_frame(ctx: &Context) {
+    if !ctx.input(|i| i.pointer.primary_down() && i.focused) {
+        let key = grab_key(ctx);
+        ctx.data_mut(|d| d.remove::<SliderGrab>(key));
+    }
+}
+
+pub struct SliderResponse {
+    pub held: bool,
+    pub finished: bool,
+}
+
+pub fn slider(
+    ui: &mut Ui,
+    title: &str,
+    v: &mut i16,
+    min: i16,
+    max: i16,
+    default: i16,
+) -> SliderResponse {
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 39.));
+    let id = ui.id().with(("slider", title));
     let track = rect(r.left() + 6., r.bottom() - 10., r.width() - 12., 4.);
     let res = ui
         .interact(r, id, Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
     let range = min..=max;
-    if res.double_clicked() {
-        *v = default;
-    } else if (res.is_pointer_button_down_on() || res.clicked())
-        && let Some(pos) = res.interact_pointer_pos()
+    let ctx = ui.ctx();
+    let (pressed, down, position) = ui.input(|i| {
+        let released = i.events.iter().rev().find_map(|event| match event {
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: false,
+                pos,
+                ..
+            } => Some(*pos),
+            _ => None,
+        });
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down() && i.focused,
+            released.or_else(|| i.pointer.interact_pos()),
+        )
+    });
+    let mut grab = slider_grab(ctx);
+    if grab.is_none()
+        && ui.is_enabled()
+        && pressed
+        && (res.is_pointer_button_down_on()
+            || res.clicked_by(PointerButton::Primary)
+            || res.drag_stopped_by(PointerButton::Primary))
     {
-        *v = remap_clamp(pos.x, track.x_range(), min as f32..=max as f32).round() as i16;
+        let start = SliderGrab { id, track };
+        let key = grab_key(ctx);
+        ctx.data_mut(|d| d.insert_temp(key, start));
+        grab = Some(start);
+    }
+    let owner = grab.filter(|g| g.id == id);
+    let held = owner.is_some() && down;
+    let finished = (owner.is_some() && !down)
+        || res.clicked_by(PointerButton::Primary)
+        || res.drag_stopped_by(PointerButton::Primary);
+    if held {
+        ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+        if ui.input(|i| i.pointer.is_decidedly_dragging()) && ctx.dragged_id() != Some(id) {
+            ctx.set_dragged_id(id);
+        }
+    }
+    if res.double_clicked_by(PointerButton::Primary) {
+        *v = default;
+    } else if (held || finished)
+        && let Some(pos) = position
+    {
+        let original = owner.map_or(track, |g| g.track);
+        *v = remap_clamp(pos.x, original.x_range(), min as f32..=max as f32).round() as i16;
     }
     if res.has_focus() {
         ui.input(|i| {
@@ -211,7 +290,7 @@ pub fn slider(ui: &mut Ui, title: &str, v: &mut i16, min: i16, max: i16, default
         });
     }
     let p = ui.painter();
-    let active = *v != default || res.hovered() || res.dragged();
+    let active = *v != default || res.hovered() || held;
     label(
         p,
         r.left_top() + vec2(0., 9.),
@@ -263,10 +342,17 @@ pub fn slider(ui: &mut Ui, title: &str, v: &mut i16, min: i16, max: i16, default
     p.circle_filled(pos2(x, y), 7., PANEL);
     p.circle_filled(
         pos2(x, y),
-        if res.hovered() { 6. } else { 5.5 },
+        if held {
+            7.
+        } else if res.hovered() {
+            6.
+        } else {
+            5.5
+        },
         if active { GREEN } else { TEXT },
     );
-    res.on_hover_text("Double-click to reset")
+    res.on_hover_text("Double-click to reset");
+    SliderResponse { held, finished }
 }
 
 pub fn plot(ui: &mut Ui, bins: &Histogram, height: f32) {
@@ -299,5 +385,75 @@ pub fn plot(ui: &mut Ui, bins: &Histogram, height: f32) {
         }
         p.add(Shape::mesh(mesh));
         p.add(Shape::line(edge, Stroke::new(1_f32, c.gamma_multiply(0.9))));
+    }
+}
+
+#[cfg(test)]
+mod slider_tests {
+    use super::*;
+
+    fn frame(ctx: &Context, values: &mut [i16; 2], events: Vec<Event>) -> bool {
+        let input = RawInput {
+            screen_rect: Some(rect(0., 0., 312., 200.)),
+            events,
+            ..Default::default()
+        };
+        let mut active = false;
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                slider(ui, "First", &mut values[0], 0, 100, 0);
+                slider(ui, "Second", &mut values[1], 0, 100, 0);
+                active = slider_active(ctx);
+            });
+            end_slider_frame(ctx);
+        });
+        active
+    }
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+    #[test]
+    fn drag_survives_pointer_leave_and_reentry_and_uses_release_position() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut values = [0, 4];
+        frame(&ctx, &mut values, vec![]);
+        let start = pos2(66., 30.);
+        assert!(frame(
+            &ctx,
+            &mut values,
+            vec![Event::PointerMoved(start), button(start, true)]
+        ));
+        assert_eq!(values, [20, 4]);
+        assert!(frame(
+            &ctx,
+            &mut values,
+            vec![Event::PointerMoved(pos2(400., 125.))]
+        ));
+        assert_eq!(values, [100, 4]);
+        assert!(frame(&ctx, &mut values, vec![Event::PointerGone]));
+        assert!(frame(&ctx, &mut values, vec![]));
+        assert!(frame(
+            &ctx,
+            &mut values,
+            vec![Event::PointerMoved(pos2(96., 76.))]
+        ));
+        assert_eq!(values, [30, 4]);
+        assert!(!frame(
+            &ctx,
+            &mut values,
+            vec![
+                button(pos2(246., 172.), false),
+                Event::PointerMoved(pos2(30., 80.))
+            ]
+        ));
+        assert_eq!(values, [80, 4]);
+        assert!(!frame(&ctx, &mut values, vec![Event::PointerMoved(start)]));
+        assert_eq!(values, [80, 4]);
     }
 }

@@ -145,7 +145,9 @@ pub fn open(path: &Path) -> Result<Document, Problem> {
         } else {
             None
         };
-        layers.push(Layer { data, mask, props });
+        let mut layer = Layer { data, mask, props };
+        crate::studio::restore_sample_type(&mut layer);
+        layers.push(layer);
     }
     let mut doc = Document::from_stack(
         Stack {

@@ -98,7 +98,12 @@ fn screen(bounds: Rect, img: Rect, scale: f32) -> Rect {
     )
 }
 
-fn border(ui: &Ui, clip: Rect, bounds: Rect, active: bool) -> Option<usize> {
+enum BorderAction {
+    Edit,
+    Drag(usize),
+}
+
+fn border(ui: &Ui, clip: Rect, bounds: Rect, active: bool) -> Option<BorderAction> {
     let p = ui.painter_at(clip);
     let frame =
         Rect::from_center_size(bounds.center(), bounds.size().max(vec2(20., 16.))).expand(9.);
@@ -132,11 +137,15 @@ fn border(ui: &Ui, clip: Rect, bounds: Rect, active: bool) -> Option<usize> {
             .interact(
                 edge.expand(5.).intersect(clip),
                 ui.id().with(("text edge", i)),
-                Sense::drag(),
+                Sense::click_and_drag(),
             )
-            .on_hover_cursor(CursorIcon::Move);
+            .on_hover_cursor(CursorIcon::Move)
+            .on_hover_text("Click to edit text   ·   Drag to move");
+        if res.clicked_by(PointerButton::Primary) {
+            started = Some(BorderAction::Edit);
+        }
         if res.drag_started_by(PointerButton::Primary) {
-            started = Some(8);
+            started = Some(BorderAction::Drag(8));
         }
     }
     for (i, pt) in grips(frame).into_iter().enumerate() {
@@ -152,7 +161,7 @@ fn border(ui: &Ui, clip: Rect, bounds: Rect, active: bool) -> Option<usize> {
             )
             .on_hover_cursor(cursor(i));
         if res.drag_started_by(PointerButton::Primary) {
-            started = Some(i);
+            started = Some(BorderAction::Drag(i));
         }
         let r = Rect::from_center_size(pt, Vec2::splat(if res.hovered() { 11. } else { 9. }));
         p.rect_filled(r.expand(1.5), 2, INK);
@@ -468,7 +477,11 @@ impl Editor {
         if bounds.width() == 0. {
             visible.max.x += 40.;
         }
-        if let Some(handle) = border(ui, viewport, visible, focused)
+        let action = border(ui, viewport, visible, focused);
+        if matches!(action, Some(BorderAction::Edit)) && !focused {
+            self.edit_existing(existing, None);
+            ctx.request_repaint();
+        } else if let Some(BorderAction::Drag(handle)) = action
             && let Some(pt) = pointer
         {
             if !focused {

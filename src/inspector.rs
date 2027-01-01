@@ -91,12 +91,17 @@ impl Editor {
         ui.spacing_mut().item_spacing.y = gap;
         plot(
             ui,
-            &self.preview.bins,
+            self.scrub
+                .as_ref()
+                .and_then(|s| s.bins.as_ref())
+                .unwrap_or(&self.preview.bins),
             (height - 447. - gap * 15.).clamp(62., 112.),
         );
         ui.add_space(6.);
         let mut grade = self.doc.current().grade;
-        let mut dragging = false;
+        if let Some(Change::Tone(g, _)) = self.live_change() {
+            grade = g;
+        }
         for (idx, name) in CONTROLS.iter().enumerate() {
             match idx {
                 0 => heading(ui, ic::SUN, "Light"),
@@ -111,7 +116,7 @@ impl Editor {
                 _ => {}
             }
             let old = grade.values[idx];
-            let res = slider(
+            slider(
                 ui,
                 name,
                 &mut grade.values[idx],
@@ -120,9 +125,8 @@ impl Editor {
                 0,
             );
             if grade.values[idx] != old {
-                self.doc.adjust(grade, name, self.dragging_slider);
+                self.set_change(ui.ctx(), Change::Tone(grade, name));
             }
-            dragging |= res.is_pointer_button_down_on();
         }
         divider(ui);
         heading(ui, ic::CIRCLE_HALF, "Tone curve");
@@ -147,11 +151,12 @@ impl Editor {
         points.push(r.right_top());
         p.add(Shape::line(points, Stroke::new(1.8_f32, GREEN)));
         for (i, name) in ["Darks", "Midtones", "Lights"].iter().enumerate() {
-            let res = slider(ui, name, &mut grade.curve[i], -64, 63, 0);
-            self.doc.adjust(grade, "Tone curve", self.dragging_slider);
-            dragging |= res.is_pointer_button_down_on();
+            let old = grade.curve[i];
+            slider(ui, name, &mut grade.curve[i], -64, 63, 0);
+            if old != grade.curve[i] {
+                self.set_change(ui.ctx(), Change::Tone(grade, "Tone curve"));
+            }
         }
-        self.dragging_slider = dragging;
     }
 
     fn history(&mut self, ui: &mut Ui) {
@@ -647,19 +652,15 @@ impl Editor {
                     128,
                     8,
                 );
-                refine |= tolerance.drag_stopped()
-                    || tolerance.clicked()
-                    || (previous.0 != self.studio.wand_tolerance
-                        && !tolerance.is_pointer_button_down_on());
+                refine |= tolerance.finished
+                    || (previous.0 != self.studio.wand_tolerance && !tolerance.held);
                 refine |= ui
                     .checkbox(&mut self.studio.contiguous, "Contiguous pixels only")
                     .changed();
             }
         }
         let feather = slider(ui, "Feather (px)", &mut self.studio.feather, 0, 32, 0);
-        refine |= feather.drag_stopped()
-            || feather.clicked()
-            || (previous.1 != self.studio.feather && !feather.is_pointer_button_down_on());
+        refine |= feather.finished || (previous.1 != self.studio.feather && !feather.held);
         if self.tool == Tool::Wand
             && refine
             && let Some(seed) = self.doc.current().wand
