@@ -1,6 +1,6 @@
-use crate::engine::Grade;
 use crate::layers::Stack;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
+use crate::{engine::Grade, selection::Seed};
+use image::{DynamicImage, GrayImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use std::{
     io::BufWriter,
     path::{Path, PathBuf},
@@ -89,6 +89,10 @@ pub struct Revision {
     pub grade: Grade,
     pub label: &'static str,
     pub id: u64,
+    // A selection changes history but does not change the saved project.
+    content_id: u64,
+    pub selection: Option<Arc<GrayImage>>,
+    pub wand: Option<Seed>,
 }
 
 pub struct Document {
@@ -119,6 +123,9 @@ impl Document {
             grade,
             label: "Opened image",
             id: 0,
+            content_id: 0,
+            wand: None,
+            selection: None,
         };
         Self {
             original,
@@ -144,10 +151,10 @@ impl Document {
         &self.history[self.cursor]
     }
     pub fn dirty(&self) -> bool {
-        self.current().id != self.saved
+        self.current().content_id != self.saved
     }
     pub fn mark_saved(&mut self) {
-        self.saved = self.current().id;
+        self.saved = self.current().content_id;
     }
     pub fn stack(&self) -> &Stack {
         &self.current().stack
@@ -159,6 +166,13 @@ impl Document {
         let pixels = stack.composite();
         self.push(
             Revision {
+                selection: self
+                    .current()
+                    .selection
+                    .clone()
+                    .filter(|m| m.dimensions() == pixels.dimensions()),
+                content_id: 0,
+                wand: None,
                 stack,
                 pixels,
                 grade: self.current().grade,
@@ -190,6 +204,56 @@ impl Document {
         );
     }
     fn push(&mut self, mut revision: Revision, merge: bool) {
+        revision.wand = None;
+        revision.content_id = self.sequence + 1;
+        self.append(revision, merge);
+    }
+    pub fn select_pixels(&mut self, mask: Option<GrayImage>, label: &'static str) {
+        let selection =
+            mask.filter(|m| m.dimensions() == self.stack().dims() && m.iter().any(|&v| v != 0));
+        if self.current().selection.as_deref() == selection.as_ref() {
+            return;
+        }
+        self.append(
+            Revision {
+                selection: selection.map(Arc::new),
+                wand: None,
+                label,
+                ..self.current().clone()
+            },
+            false,
+        );
+    }
+    // Refining a wand click always uses its original starting mask. This
+    // allows narrowing an additive selection and undoing the click in one step.
+    pub fn wand_selection(&mut self, seed: Seed, area: GrayImage, refine: bool) {
+        if refine && (self.cursor == 0 || self.current().wand.is_none()) {
+            return;
+        }
+        let before = &self.history[self.cursor - usize::from(refine)];
+        let mask = seed.mode.combine(before.selection.as_deref(), area);
+        let selection = mask.iter().any(|&a| a != 0).then(|| Arc::new(mask));
+        if refine {
+            self.history.truncate(self.cursor + 1);
+            self.history[self.cursor].selection = selection;
+        } else if self.current().selection != selection {
+            self.append(
+                Revision {
+                    selection,
+                    wand: Some(seed),
+                    label: "Magic wand",
+                    ..self.current().clone()
+                },
+                false,
+            );
+        }
+    }
+    // Called only immediately after committing an operation that consumes the
+    // mask. Undo still has the mask from before the crop, paste or layer mask.
+    pub fn consume_selection(&mut self) {
+        self.history[self.cursor].selection = None;
+    }
+    fn append(&mut self, mut revision: Revision, merge: bool) {
         let label = revision.label;
         self.history.truncate(self.cursor + 1);
         if merge && self.cursor > 0 && self.current().label == label && self.dirty() {
@@ -203,6 +267,11 @@ impl Document {
         let mut seen = std::collections::HashSet::new();
         let mut start = 0;
         for (n, r) in self.history.iter().rev().enumerate() {
+            if let Some(mask) = &r.selection
+                && seen.insert(Arc::as_ptr(mask) as usize)
+            {
+                total += mask.len();
+            }
             for l in &r.stack.layers {
                 if seen.insert(Arc::as_ptr(&l.data) as usize) {
                     total += l.data.len();
@@ -280,6 +349,42 @@ mod tests {
         assert_eq!(doc.history.len(), 2);
         doc.reset();
         assert_eq!(doc.current().pixels.dimensions(), (4, 3));
+    }
+
+    #[test]
+    fn wand_refinement_undo_and_save_state() {
+        use crate::selection::Mode;
+        let mut doc = Document::new(RgbaImage::new(3, 1), None);
+        let mask = |a| GrayImage::from_raw(3, 1, a).unwrap();
+        let seed = Seed {
+            x: 1,
+            y: 0,
+            mode: Mode::Add,
+        };
+        doc.select_pixels(Some(mask(vec![255, 0, 0])), "Marquee");
+        doc.wand_selection(seed, mask(vec![0, 255, 255]), false);
+        doc.wand_selection(seed, mask(vec![0, 255, 0]), true);
+        assert_eq!(doc.cursor, 2);
+        assert_eq!(
+            doc.current().selection.as_deref(),
+            Some(&mask(vec![255, 255, 0]))
+        );
+        doc.cursor -= 1;
+        assert_eq!(
+            doc.current().selection.as_deref(),
+            Some(&mask(vec![255, 0, 0]))
+        );
+        assert!(!doc.dirty());
+        doc.cursor += 1;
+        doc.commit(doc.stack().clone(), "Paint", false);
+        assert!(doc.dirty());
+        doc.mark_saved();
+        doc.select_pixels(None, "Deselect");
+        assert!(!doc.dirty());
+        doc.cursor -= 1;
+        assert!(doc.current().selection.is_some());
+        doc.cursor -= 1;
+        assert!(doc.dirty());
     }
 
     #[test]

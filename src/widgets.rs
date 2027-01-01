@@ -24,7 +24,7 @@ pub fn regular(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-pub fn setup(ctx: &Context) {
+pub fn install_fonts(ctx: &Context, name: &str) {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
         (
@@ -52,7 +52,16 @@ pub fn setup(ctx: &Context) {
     fonts
         .families
         .insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
+    fonts
+        .font_data
+        .insert("typeface".into(), crate::fonts::editor_data(name).into());
+    fonts
+        .families
+        .insert(FontFamily::Name("type".into()), vec!["typeface".into()]);
     ctx.set_fonts(fonts);
+}
+pub fn setup(ctx: &Context) {
+    install_fonts(ctx, crate::fonts::DEFAULT);
     let mut style = Style {
         visuals: Visuals::dark(),
         ..Default::default()
@@ -186,7 +195,7 @@ pub fn slider(ui: &mut Ui, title: &str, v: &mut i16, min: i16, max: i16, default
     let range = min..=max;
     if res.double_clicked() {
         *v = default;
-    } else if res.is_pointer_button_down_on()
+    } else if (res.is_pointer_button_down_on() || res.clicked())
         && let Some(pos) = res.interact_pointer_pos()
     {
         *v = remap_clamp(pos.x, track.x_range(), min as f32..=max as f32).round() as i16;

@@ -24,6 +24,8 @@ pub const MAX_LAYERS: usize = 96;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TypeInfo {
+    #[serde(default = "crate::fonts::default_name")]
+    pub font: String,
     pub text: String,
     pub color: [u8; 3],
     pub size: i16,

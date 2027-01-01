@@ -1,8 +1,13 @@
 mod canvas;
+mod fonts;
+mod picker;
+use picker::Pick;
 mod layers;
 mod paint;
 mod project;
+mod selection;
 mod studio;
+mod type_tool;
 use image::{GrayImage, Luma, Rgba};
 use layers::{Layer, Stack, Transform};
 use studio::Studio;
@@ -103,6 +108,7 @@ enum Dialog {
     Error(String),
 }
 enum Output {
+    Picked(Pick, Option<PathBuf>),
     Opened(Box<Document>),
     Imported(RgbaImage, String),
     Project(PathBuf),
@@ -184,8 +190,10 @@ struct Editor {
     color: [u8; 3],
     text: String,
     text_size: i16,
-    text_pos: [f32; 2],
-    overlay: Option<canvas::Caption>,
+    font_name: String,
+    editor_font: String,
+    font_search: String,
+    inline: Option<type_tool::Inline>,
     size: [u32; 2],
     linked: bool,
     compare: bool,
@@ -196,6 +204,21 @@ struct Editor {
     format: Format,
     quality: i16,
     notice: Option<(String, Instant)>,
+}
+
+fn shortcut_event(events: &[Event]) -> Option<(Key, Modifiers)> {
+    events.iter().find_map(|event| match event {
+        Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => Some((*key, *modifiers)),
+        Event::Copy => Some((Key::C, Modifiers::COMMAND)),
+        Event::Cut => Some((Key::X, Modifiers::COMMAND)),
+        Event::Paste(_) => Some((Key::V, Modifiers::COMMAND)),
+        _ => None,
+    })
 }
 
 impl Editor {
@@ -217,6 +240,7 @@ impl Editor {
             "icon",
         );
         Self {
+            text_size: (doc.stack().dims().1 / 16).clamp(12, 100) as i16,
             doc,
             studio: Studio::default(),
             logo,
@@ -229,9 +253,10 @@ impl Editor {
             brush_size: 24,
             color: [255; 3],
             text: String::new(),
-            text_size: 80,
-            text_pos: [0.5, 0.5],
-            overlay: None,
+            font_name: fonts::default_name(),
+            editor_font: fonts::default_name(),
+            font_search: String::new(),
+            inline: None,
             size: [1, 1],
             linked: true,
             compare: false,
@@ -246,9 +271,8 @@ impl Editor {
     }
 
     fn choose_tool(&mut self, tool: Tool) {
-        if self.studio.edit_type {
-            self.text.clear();
-        }
+        self.text.clear();
+        self.inline = None;
         self.studio.edit_type = false;
         self.tool = tool;
         self.stroke.clear();
@@ -259,8 +283,7 @@ impl Editor {
             self.studio.mask = false;
         }
         self.crop = Default::default();
-        self.text_pos = [0.5, 0.5];
-        self.overlay = None;
+
         let (w, h) = self.doc.current().pixels.dimensions();
         self.size = [w, h];
         if tool == Tool::Crop {
@@ -276,7 +299,6 @@ impl Editor {
         self.doc.cursor = index;
         if self.doc.current().pixels.dimensions() != dims {
             self.view = Default::default();
-            self.studio.selection = None;
             self.studio.sample = None;
         }
         self.studio.mask = false;
@@ -298,7 +320,7 @@ impl Editor {
         });
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &Context) {
         let Some((_, receiver)) = &self.job else {
             return;
         };
@@ -311,6 +333,8 @@ impl Editor {
         };
         self.job = None;
         match result {
+            Ok(Output::Picked(_, None)) => {}
+            Ok(Output::Picked(op, Some(path))) => self.picked(ctx, op, path),
             Ok(Output::Opened(doc)) => self.replace_document(*doc),
             Ok(Output::Project(path)) => {
                 self.doc.project = Some(path);
@@ -337,6 +361,7 @@ impl Editor {
     }
 
     fn request(&mut self, ctx: &Context, intent: Intent) {
+        self.commit_text();
         if self.doc.dirty() {
             self.dialog = Some(Dialog::Discard(intent));
         } else {
@@ -366,37 +391,12 @@ impl Editor {
         }
     }
     fn open(&mut self, ctx: &Context) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Open image or project")
-            .add_filter(
-                "Images",
-                &[
-                    "twake", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff",
-                ],
-            )
-            .pick_file()
-        {
-            self.request(ctx, Intent::Open(path));
-        }
+        self.pick(ctx, Pick::Open);
     }
-
     fn export(&mut self, ctx: &Context) {
-        let format = self.format;
-        let name = self.doc.name();
-        let stem = std::path::Path::new(&name)
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("Export image")
-            .add_filter(format.ext().to_uppercase(), &[format.ext()])
-            .set_file_name(format!("{stem}-edited.{}", format.ext()));
-        if let Some(dir) = self.doc.path.as_ref().and_then(|p| p.parent()) {
-            dialog = dialog.set_directory(dir);
-        }
-        let Some(mut path) = dialog.save_file() else {
-            return;
-        };
+        self.pick(ctx, Pick::Export(self.format));
+    }
+    fn export_to(&mut self, ctx: &Context, format: Format, mut path: PathBuf) {
         if path.extension().is_none() {
             path.set_extension(format.ext());
             if path.exists() {
@@ -422,17 +422,42 @@ impl Editor {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if ctx.wants_keyboard_input() {
+        if Popup::is_any_open(ctx) {
             return;
         }
-        let key = |k| ctx.input(|i| i.key_pressed(k));
-        if ctx.input(|i| i.modifiers.command) {
+        // Ctrl can already be released by the end of a busy frame. Read
+        // modifiers from the event that actually caused the shortcut.
+        let Some((pressed, modifiers)) = ctx.input(|i| shortcut_event(&i.events)) else {
+            return;
+        };
+        let key = |k| pressed == k;
+        if self.inline.is_some() {
+            if key(Key::Escape) {
+                self.choose_tool(Tool::Move);
+            } else if key(Key::Enter) {
+                self.commit_text();
+            } else if modifiers.command && key(Key::S) {
+                self.save_project(ctx, modifiers.shift);
+            } else if modifiers.command && key(Key::E) {
+                self.commit_text();
+                self.dialog = Some(Dialog::Export);
+            }
+            return;
+        }
+        if ctx.wants_keyboard_input() && matches!(self.tool, Tool::Resize | Tool::Move) {
+            return;
+        }
+        if modifiers.command {
             if key(Key::N) {
                 self.dialog = Some(Dialog::New);
             } else if key(Key::S) {
-                self.save_project(ctx, ctx.input(|i| i.modifiers.shift));
+                self.save_project(ctx, modifiers.shift);
             } else if key(Key::D) {
-                self.studio.selection = None;
+                self.doc.select_pixels(None, "Deselect");
+            } else if key(Key::A) {
+                let (w, h) = self.doc.stack().dims();
+                self.doc
+                    .select_pixels(Some(GrayImage::from_pixel(w, h, Luma([255]))), "Select all");
             } else if key(Key::J) {
                 self.layer_action(studio::Command::Duplicate);
             } else if key(Key::C) || key(Key::X) {
@@ -440,12 +465,13 @@ impl Editor {
             } else if key(Key::V) {
                 self.paste_selection();
             } else if key(Key::I) {
-                self.invert_selection(ctx);
+                self.invert_selection();
             } else if key(Key::O) {
                 self.open(ctx);
             } else if key(Key::E) {
+                self.commit_text();
                 self.dialog = Some(Dialog::Export);
-            } else if key(Key::Y) || key(Key::Z) && ctx.input(|i| i.modifiers.shift) {
+            } else if key(Key::Y) || key(Key::Z) && modifiers.shift {
                 self.jump(self.doc.cursor + 1);
             } else if key(Key::Z) {
                 self.jump(self.doc.cursor.saturating_sub(1));
@@ -459,7 +485,17 @@ impl Editor {
         } else if key(Key::F1) {
             self.dialog = Some(Dialog::Keys);
         } else if key(Key::Escape) {
-            self.choose_tool(Tool::Move);
+            if !self.stroke.is_empty() {
+                self.stroke.clear();
+                self.studio.pressure.clear();
+            } else if self.doc.current().selection.is_some()
+                && self.tool != Tool::Crop
+                && self.studio.transform == [100, 0]
+            {
+                self.doc.select_pixels(None, "Deselect");
+            } else {
+                self.choose_tool(Tool::Move);
+            }
         } else if key(Key::Num0) {
             self.view = Default::default();
         } else if key(Key::Num1) {
@@ -598,7 +634,9 @@ impl Editor {
         self.compare = btn
             .on_hover_text("Hold to see the original  ·  Space")
             .is_pointer_button_down_on()
-            || !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_down(Key::Space));
+            || self.inline.is_none()
+                && !ui.ctx().wants_keyboard_input()
+                && ui.input(|i| i.key_down(Key::Space));
         if action(
             ui,
             rect(r.right() - 127., y - 18., 109., 36.),
@@ -609,6 +647,7 @@ impl Editor {
         .on_hover_text("Export a copy  ·  Ctrl+E")
         .clicked()
         {
+            self.commit_text();
             self.dialog = Some(Dialog::Export);
         }
     }
@@ -630,6 +669,7 @@ impl Editor {
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(name);
             if btn.clicked() {
+                self.commit_text();
                 self.choose_tool(tool);
             }
             let fg = if self.tool == tool {
@@ -678,12 +718,21 @@ impl Editor {
     fn dialogs(&mut self, ctx: &Context) {
         let frame = Frame::window(&ctx.style()).inner_margin(22);
         if let Some((message, _)) = &self.job {
-            Modal::new(Id::new("busy")).frame(frame).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(*message);
-                });
-            });
+            let cancel = Modal::new(Id::new("busy"))
+                .frame(frame)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(*message);
+                    });
+                    *message == picker::WAITING && ui.button("Cancel request").clicked()
+                })
+                .inner;
+            // File pickers only send paths. Dropping the receiver cannot race a write.
+            if cancel {
+                self.job = None;
+                ctx.request_repaint();
+            }
             return;
         }
         let Some(dialog) = self.dialog.take() else {
@@ -723,7 +772,7 @@ impl Editor {
                     ui.heading("Keyboard shortcuts");
                     divider(ui);
                     Grid::new("keys").spacing([22.,10.]).show(ui,|ui|{
-                        for (name,keys) in [("Open image","Ctrl + O"),("Save project / Save as","Ctrl + S / Ctrl + Shift + S"),("New / Export","Ctrl + N / Ctrl + E"),("Copy / Cut / Paste","Ctrl + C / X / V"),("Deselect / Invert","Ctrl + D / Ctrl + I"),("Duplicate layer","Ctrl + J"),("Brush size","[  /  ]"),("Undo / Redo","Ctrl + Z / Ctrl + Shift + Z"),("Show original","Hold Space"),("Zoom / Pan","Scroll / Middle drag"),("Fit / Actual size","0 / 1"),("Adjust / Crop / Resize","A / C / R"),("Draw / Erase / Text","B / E / T"),("History","H"),("Apply crop","Enter"),("Move tool","Esc")] {
+                        for (name,keys) in [("Open image","Ctrl + O"),("Save project / Save as","Ctrl + S / Ctrl + Shift + S"),("New / Export","Ctrl + N / Ctrl + E"),("Copy / Cut / Paste","Ctrl + C / X / V"),("Deselect / Invert","Ctrl + D / Ctrl + I"),("Duplicate layer","Ctrl + J"),("Brush size","[  /  ]"),("Undo / Redo","Ctrl + Z / Ctrl + Shift + Z"),("Show original","Hold Space"),("Zoom / Pan","Scroll / Middle drag"),("Fit / Actual size","0 / 1"),("Adjust / Crop / Resize","A / C / R"),("Draw / Erase / Text","B / E / T"),("History","H"),("Apply text or crop","Enter"),("Move tool","Esc")] {
                             ui.label(name);ui.colored_label(GREEN,keys);ui.end_row();
                         }
                     });
@@ -762,9 +811,7 @@ impl Editor {
                         slider(ui,"Quality",&mut self.quality,1,100,92);
                         hint(ui,"Transparent areas will be filled with white.");
                     } else {hint(ui,"Lossless image with transparency.");}
-                    if self.tool==Tool::Text && self.overlay.is_some() {
-                        hint(ui,"Your text is still a preview. Use Add text first to include it.");
-                    } else if self.studio.transform!=[100,0] {
+                    if self.studio.transform!=[100,0] {
                         hint(ui,"Apply the transform first to include it.");
                     } else if self.tool==Tool::Crop {
                         hint(ui,"Apply the crop first to export only the selection.");
@@ -791,7 +838,11 @@ impl Editor {
 
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.poll();
+        let was_busy = self.job.is_some();
+        self.poll(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.commit_text();
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
             && (self.doc.dirty() || self.job.is_some())
@@ -802,7 +853,7 @@ impl eframe::App for Editor {
             }
         }
         let available = self.job.is_none() && self.dialog.is_none();
-        if available {
+        if available && !was_busy {
             if let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
             {
@@ -814,7 +865,7 @@ impl eframe::App for Editor {
         CentralPanel::default()
             .frame(Frame::NONE.fill(CANVAS))
             .show(ctx, |ui| {
-                if !available {
+                if !available || self.job.is_some() || self.dialog.is_some() || was_busy {
                     ui.disable();
                 }
                 let r = ui.max_rect();
@@ -824,6 +875,9 @@ impl eframe::App for Editor {
                 let panel = rect(r.right() - sidebar, top.bottom(), sidebar, rail.height());
                 let work = Rect::from_min_max(rail.right_top(), panel.left_bottom());
                 self.top(ui, top);
+                if self.job.is_some() || self.dialog.is_some() {
+                    ui.disable();
+                }
                 self.rail(ui, rail);
                 let split = panel.bottom() - (panel.height() * 0.44).clamp(235., 420.);
                 self.layer_panel(ui, Rect::from_min_max(pos2(panel.left(), split), panel.max));

@@ -6,10 +6,11 @@ A desktop image editor for Linux, written in Rust. Combine images, paint on tran
 
 ## Try it
 
-Launch Tintwake to explore a four-layer sample. Select the title and choose **Edit text**, or click the eye beside **Foreground shade** to compare the lighting. Press **Ctrl+N** to start a white or transparent canvas. Open an image with **Ctrl+O** or drop it onto the window.
+Launch Tintwake to explore a four-layer sample. Double-click the title with the Move tool, or click the eye beside **Foreground shade** to compare the lighting. Press **Ctrl+N** to start a white or transparent canvas. Open an image with **Ctrl+O** or drop it onto the window.
 
 - **Compose** with 12 blend modes, layer masks, opacity, position, scale, rotation, flips, editable text, and layer reordering. The picture icon beside Layers imports an image into the current project. The plus button creates a transparent layer.
-- **Select** with a rectangular or elliptical marquee, freehand lasso, or contiguous magic wand. Adjust feathering before drawing a selection. Convert the selection into a mask with the half-circle button. In mask mode the brush hides pixels and the eraser reveals them.
+- **Type** directly on the image with **T**. Click existing text to edit it. Search **Typeface** for a family or style. Drag the dotted border to move the line or one of its eight handles to resize. Press Enter to apply or Esc to cancel. Text already flattened into an image is part of its pixels.
+- **Select** with a rectangular or elliptical marquee, freehand lasso, or magic wand. Use Shift to add, Alt to subtract or both to intersect. The wand starts with connected colors at tolerance 8. Lower the tolerance to isolate similar shades or disable contiguous mode to match across the image. Adjust tolerance and feathering after the click to refine it. Undo and Redo include selections. Convert the selection into a mask with the half-circle button. In mask mode the brush hides pixels and the eraser reveals them.
 - **Paint** with adjustable size, hardness and opacity. Use the eyedropper, flood fill, two-color gradient and shape tools. Size follows pressure when the input backend supplies it. The two overlapping color swatches swap the foreground and background.
 - **Retouch** with the clone stamp or healing brush. Click to sample, paint over the target, and Alt-click to pick a new source. Try this on a blank top layer. The tools sample the composite before global adjustments. The healing brush offsets sampled color using the local source and target tones.
 - **Adjust** exposure, contrast, highlights, shadows, saturation, warmth, tint, vignette, and a three-point tone curve. Inspect the RGB histogram and hold Space to compare with the initial image. Double-click a slider to reset it.
@@ -20,7 +21,7 @@ Launch Tintwake to explore a four-layer sample. Select the title and choose **Ed
 
 **Ctrl+E** exports a flattened PNG, lossless WebP or JPEG. JPEG quality is adjustable and transparent areas render white. Exporting leaves the editable project unsaved. Apply any pending text, crop, or transform before saving or exporting.
 
-The editor works in 8-bit RGBA. It reads PNG, JPEG, WebP, BMP, GIF and TIFF, with the first frame or page used for multi-image files. It applies image orientation on import. Exports omit original metadata. Text uses the bundled Lato Bold typeface. Painting directly onto type or applying a pixel transform rasterizes it. Moving a layer preserves its offset. Pixel operations can clip off-canvas content.
+The editor works in 8-bit RGBA. It reads PNG, JPEG, WebP, BMP, GIF and TIFF, with the first frame or page used for multi-image files. It applies image orientation on import. Exports omit original metadata. Text layers support one line of up to 80 characters. The font picker offers bundled Lato Regular and Bold plus supported installed faces from Fontconfig. Projects store rendered pixels and font names. If a font is unavailable, editing uses Lato Bold as a fallback. Painting directly onto type or applying a pixel transform rasterizes it. Moving a layer preserves its offset. Pixel operations can clip off-canvas content.
 
 Canvases are limited to 48 megapixels and 16,384 pixels per side, with a maximum of 96 layers and 96 megapixels across the stack. The history keeps up to 80 revisions and trims older entries as memory use grows.
 
@@ -34,7 +35,7 @@ Canvases are limited to 48 megapixels and 16,384 pixels per side, with a maximum
 | Copy, cut, paste within Tintwake | Ctrl+C, Ctrl+X, Ctrl+V |
 | Duplicate layer | Ctrl+J |
 | Marquee, lasso, magic wand | M, L, W |
-| Invert selection, deselect, clear selected pixels | Ctrl+I, Ctrl+D, Delete |
+| Select all, invert selection, deselect, clear selected pixels | Ctrl+A, Ctrl+I, Ctrl+D or Esc, Delete |
 | Move, crop, resize | V, C, R |
 | Paint, erase, sample color | B, E, I |
 | Decrease or increase brush size | [ or ] |
@@ -50,7 +51,7 @@ Canvases are limited to 48 megapixels and 16,384 pixels per side, with a maximum
 Tested on Ubuntu with stable Rust, a C linker, Cargo, OpenGL, and the desktop file chooser portal. The build uses eframe with Wayland and X11 support. Install a current stable Rust toolchain and the Linux build prerequisites for your distribution. On Ubuntu the following packages provide the build tools and desktop integration utilities.
 
 ```sh
-sudo apt install build-essential pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev desktop-file-utils xdg-user-dirs shared-mime-info libglib2.0-bin
+sudo apt install fontconfig build-essential pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev desktop-file-utils xdg-user-dirs shared-mime-info libglib2.0-bin
 cargo run --release --locked
 ```
 

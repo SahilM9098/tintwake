@@ -3,9 +3,39 @@ use image::{GrayImage, Luma, Rgba, RgbaImage};
 use std::{collections::VecDeque, sync::Arc};
 
 pub fn flood(image: &RgbaImage, x: u32, y: u32, tolerance: i16) -> GrayImage {
+    color_region(image, x, y, true, |p, key| {
+        (0..4).all(|i| key[i].abs_diff(p[i]) <= tolerance as u8)
+    })
+}
+
+pub fn wand(image: &RgbaImage, x: u32, y: u32, tolerance: i16, contiguous: bool) -> GrayImage {
+    let limit = i32::from(tolerance).pow(2);
+    color_region(image, x, y, contiguous, |p, key| {
+        if p[3] == 0 && key[3] == 0 {
+            return true;
+        }
+        (0..4)
+            .map(|i| (i32::from(key[i]) - i32::from(p[i])).pow(2))
+            .sum::<i32>()
+            <= limit
+    })
+}
+
+fn color_region(
+    image: &RgbaImage,
+    x: u32,
+    y: u32,
+    contiguous: bool,
+    matches: impl Fn(Rgba<u8>, Rgba<u8>) -> bool,
+) -> GrayImage {
     let (w, h) = image.dimensions();
     let (x, y) = (x.min(w - 1), y.min(h - 1));
     let key = image[(x, y)];
+    if !contiguous {
+        return GrayImage::from_fn(w, h, |x, y| {
+            Luma([if matches(image[(x, y)], key) { 255 } else { 0 }])
+        });
+    }
     let mut mask = GrayImage::new(w, h);
     let mut queue = VecDeque::from([(x, y)]);
     mask[(x, y)] = Luma([255]);
@@ -20,7 +50,7 @@ pub fn flood(image: &RgbaImage, x: u32, y: u32, tolerance: i16) -> GrayImage {
                 continue;
             }
             let p = image[(nx, ny)];
-            if (0..4).all(|i| key[i].abs_diff(p[i]) <= tolerance as u8) {
+            if matches(p, key) {
                 mask[(nx, ny)] = Luma([255]);
                 queue.push_back((nx, ny));
             }
@@ -203,26 +233,6 @@ impl Paint<'_> {
             }
         }
     }
-}
-pub fn overlay(mask: &GrayImage) -> RgbaImage {
-    RgbaImage::from_fn(mask.width(), mask.height(), |x, y| {
-        let a = mask[(x, y)][0];
-        if a > 127
-            && (x == 0
-                || y == 0
-                || x + 1 == mask.width()
-                || y + 1 == mask.height()
-                || mask[(x - 1, y)][0] < 128
-                || mask[(x + 1, y)][0] < 128
-                || mask[(x, y - 1)][0] < 128
-                || mask[(x, y + 1)][0] < 128)
-        {
-            let c = if (x + y) % 14 < 7 { 255 } else { 0 };
-            Rgba([c, c, c, 255])
-        } else {
-            Rgba([30, 34, 56, (255 - a) / 3])
-        }
-    })
 }
 #[cfg(test)]
 mod tests {

@@ -115,6 +115,7 @@ pub fn open(path: &Path) -> Result<Document, Problem> {
     for (props, masked) in meta.layers {
         if props.lettering.as_ref().is_some_and(|info| {
             info.text.chars().count() > 80
+                || info.font.len() > 256
                 || !(6..=256).contains(&info.size)
                 || info
                     .center
@@ -161,6 +162,7 @@ mod tests {
         stack.selected_mut().props.mode = 2;
         stack.selected_mut().props.lettering = Some(crate::layers::TypeInfo {
             text: "Hello".into(),
+            font: crate::fonts::REGULAR.into(),
             size: 30,
             center: [0.4, 0.7],
             color: [10, 20, 30],
@@ -188,6 +190,7 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(info.text, "Hello");
+        assert_eq!(info.font, crate::fonts::REGULAR);
         assert_eq!(info.center, [0.4, 0.7]);
         std::fs::write(&p, b"TINTWAKE\x01\xff\xff\xff\xff").unwrap();
         assert!(open(&p).is_err());

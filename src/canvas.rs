@@ -18,22 +18,6 @@ pub struct Detail {
     tex: TextureHandle,
 }
 
-pub struct Caption {
-    pub img: RgbaImage,
-    tex: TextureHandle,
-    text: String,
-    size: i16,
-    color: [u8; 3],
-}
-impl Caption {
-    pub fn origin(&self, pt: [f32; 2], (w, h): (u32, u32)) -> (i64, i64) {
-        (
-            (pt[0] * w as f32 - self.img.width() as f32 / 2.).round() as i64,
-            (pt[1] * h as f32 - self.img.height() as f32 / 2.).round() as i64,
-        )
-    }
-}
-
 fn corners(r: Rect) -> [Pos2; 4] {
     [
         r.left_top(),
@@ -175,24 +159,6 @@ fn checkerboard(p: &Painter, r: Rect) {
 }
 
 impl Editor {
-    pub fn sync_caption(&mut self, ctx: &Context) {
-        if self.overlay.as_ref().is_some_and(|o| {
-            o.text == self.text && o.color == self.color && o.size == self.text_size
-        }) {
-            return;
-        }
-        self.overlay = engine::caption(&self.text, self.text_size as f32, self.color).map(|img| {
-            let tex = texture(ctx, &img, "caption");
-            Caption {
-                img,
-                tex,
-                text: self.text.clone(),
-                color: self.color,
-                size: self.text_size,
-            }
-        });
-    }
-
     fn status(&mut self, ui: &Ui, r: Rect, scale: f32, dims: (u32, u32)) {
         let p = ui.painter();
         let y = r.center().y;
@@ -360,12 +326,11 @@ impl Editor {
                         self.crop.drag = None;
                     }
                 }
-                Tool::Text => {
-                    if (clicked || dragging) && img.contains(initial) {
-                        self.text_pos = [normalized.x, normalized.y];
-                    }
-                }
+                Tool::Text => {}
                 Tool::Move => {
+                    if start && let Some(index) = self.hit_text(img, initial) {
+                        self.doc.select(index);
+                    }
                     if start && img.contains(initial) && self.writable() {
                         self.studio.start_offset = Some(self.doc.stack().selected().props.offset);
                     }
@@ -409,6 +374,8 @@ impl Editor {
                                 self.choose_tool(Tool::Draw);
                             }
                         } else {
+                            self.studio.mark_mode =
+                                self.studio.mode.with_modifiers(ui.input(|i| i.modifiers));
                             self.stroke = vec![pt];
                             self.studio.pressure = vec![self.studio.force];
                         }
@@ -437,27 +404,13 @@ impl Editor {
                 }
             }
         }
-        if let Some((_, tex)) = &self.studio.selection {
-            p.image(tex.id(), img, UV, Color32::WHITE);
-        }
+        self.show_selection(&p, img);
         if self.tool == Tool::Crop {
             self.crop.paint(&p, img);
         }
         let inside = p.with_clip_rect(img.intersect(viewport));
-        if self.tool == Tool::Text
-            && let Some(mark) = &self.overlay
-        {
-            let (x, y) = mark.origin(self.text_pos, (w, h));
-            let at = img.min + vec2(x as f32, y as f32) * scale;
-            inside.image(
-                mark.tex.id(),
-                Rect::from_min_size(
-                    at,
-                    vec2(mark.img.width() as f32, mark.img.height() as f32) * scale,
-                ),
-                UV,
-                Color32::WHITE,
-            );
+        if matches!(self.tool, Tool::Move | Tool::Text) {
+            self.canvas_text(ui, &target, img, viewport);
         }
         if !self.stroke.is_empty() {
             let pts: Vec<_> = self

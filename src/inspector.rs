@@ -57,6 +57,7 @@ impl Editor {
         .on_hover_text("Tone and color")
         .clicked()
         {
+            self.commit_text();
             self.choose_tool(Tool::Adjust);
         }
         let inner = Rect::from_min_max(r.min + vec2(20., 62.), r.max - vec2(20., 10.));
@@ -365,14 +366,19 @@ impl Editor {
     fn marks(&mut self, ui: &mut Ui) {
         let is_text = self.tool == Tool::Text;
         if is_text {
-            ui.label("Caption");
-            ui.add(
-                TextEdit::singleline(&mut self.text)
-                    .hint_text("Type your text")
-                    .char_limit(80)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::same(8)),
-            );
+            if self.inline.is_none() {
+                hint(
+                    ui,
+                    "Click on the image to type, or click an existing text layer to edit it.",
+                );
+            } else {
+                hint(
+                    ui,
+                    "Drag the dotted border to move text. Drag a handle to resize it.",
+                );
+            }
+            ui.add_space(4.);
+            self.font_picker(ui);
             slider(ui, "Text size (px)", &mut self.text_size, 6, 256, 80);
         } else {
             if matches!(self.tool, Tool::Clone | Tool::Heal) {
@@ -460,52 +466,15 @@ impl Editor {
             divider(ui);
         }
         if is_text {
-            self.sync_caption(ui.ctx());
-            if wide(
-                ui,
-                ic::CHECK,
-                if self.studio.edit_type {
-                    "Update text"
-                } else {
-                    "Add text"
-                },
-                if self.overlay.is_some() {
-                    Kind::Accent
-                } else {
-                    Kind::Disabled
-                },
-            ) && let Some(overlay) = self.overlay.take()
-            {
-                if !self.studio.edit_type && !self.room() {
-                    return;
+            if self.inline.is_some() {
+                if wide(ui, ic::CHECK, "Apply text", Kind::Accent) {
+                    self.commit_text();
                 }
-                let mut stack = self.doc.stack().clone();
-                let (w, h) = stack.dims();
-                let mut img = RgbaImage::new(w, h);
-                let (x, y) = overlay.origin(self.text_pos, img.dimensions());
-                imageops::overlay(&mut img, &overlay.img, x, y);
-                if self.studio.edit_type {
-                    let l = stack.selected_mut();
-                    l.align();
-                    l.data = Arc::new(img);
-                    l.props.name = self.text.clone();
-                } else {
-                    stack.insert(Layer::new(self.text.clone(), Arc::new(img)));
+                if wide(ui, ic::X, "Cancel", Kind::Ghost) {
+                    self.choose_tool(Tool::Move);
                 }
-                stack.selected_mut().props.lettering = Some(layers::TypeInfo {
-                    text: self.text.clone(),
-                    color: self.color,
-                    size: self.text_size,
-                    center: self.text_pos,
-                });
-                self.doc.commit(stack, "Text layer", false);
-                self.text.clear();
-                self.choose_tool(Tool::Move);
+                hint(ui, "Enter applies the text. Esc cancels.");
             }
-            hint(
-                ui,
-                "Click or drag on the canvas to position the text. Apply to keep it on a separate layer.",
-            );
         } else if self.studio.mask {
             return;
         } else if self.tool == Tool::Erase {
@@ -530,20 +499,8 @@ impl Editor {
     fn transform_options(&mut self, ui: &mut Ui) {
         let layer = self.doc.stack().selected();
         let [x, y] = layer.props.offset;
-        if let Some(info) = layer.props.lettering.clone()
-            && wide(ui, ic::TEXT_T, "Edit text", Kind::Solid)
-            && self.writable()
-        {
-            self.choose_tool(Tool::Text);
-            let (w, h) = self.doc.stack().dims();
-            self.text = info.text;
-            self.text_size = info.size;
-            self.color = info.color;
-            self.text_pos = [
-                info.center[0] + x as f32 / w as f32,
-                info.center[1] + y as f32 / h as f32,
-            ];
-            self.studio.edit_type = true;
+        if layer.props.lettering.is_some() && wide(ui, ic::TEXT_T, "Edit text", Kind::Solid) {
+            self.edit_existing(self.doc.stack().active, None);
             return;
         }
         heading(ui, ic::BOUNDING_BOX, "Layer geometry");
@@ -638,33 +595,74 @@ impl Editor {
         });
     }
     fn selection_options(&mut self, ui: &mut Ui) {
+        use selection::Mode::*;
+        let choices = [
+            (Replace, ic::SELECTION, "New"),
+            (Add, ic::SELECTION_PLUS, "Add"),
+            (Subtract, ic::MINUS, "Subtract"),
+            (Intersect, ic::INTERSECT_SQUARE, "Intersect"),
+        ];
+        ui.columns(2, |cols| {
+            for (i, (mode, icon, name)) in choices.into_iter().enumerate() {
+                if wide(
+                    &mut cols[i % 2],
+                    icon,
+                    name,
+                    if self.studio.mode == mode {
+                        Kind::Selected
+                    } else {
+                        Kind::Solid
+                    },
+                ) {
+                    self.studio.mode = mode;
+                }
+            }
+        });
+        let previous = (self.studio.wand_tolerance, self.studio.feather);
+        let mut refine = false;
         match self.tool {
             Tool::Select => self.shape_options(ui),
             Tool::Lasso => hint(ui, "Draw a freehand outline around the region."),
             _ => {
-                slider(
+                let tolerance = slider(
                     ui,
                     "Color tolerance",
-                    &mut self.studio.tolerance,
+                    &mut self.studio.wand_tolerance,
                     0,
-                    255,
-                    28,
+                    128,
+                    8,
                 );
-                hint(ui, "Click a color to select connected pixels.");
+                refine |= tolerance.drag_stopped()
+                    || tolerance.clicked()
+                    || (previous.0 != self.studio.wand_tolerance
+                        && !tolerance.is_pointer_button_down_on());
+                refine |= ui
+                    .checkbox(&mut self.studio.contiguous, "Contiguous pixels only")
+                    .changed();
             }
         }
-        slider(
-            ui,
-            "Feather next selection (px)",
-            &mut self.studio.feather,
-            0,
-            32,
-            0,
-        );
+        let feather = slider(ui, "Feather (px)", &mut self.studio.feather, 0, 32, 0);
+        refine |= feather.drag_stopped()
+            || feather.clicked()
+            || (previous.1 != self.studio.feather && !feather.is_pointer_button_down_on());
+        if self.tool == Tool::Wand
+            && refine
+            && let Some(seed) = self.doc.current().wand
+        {
+            self.wand(seed, true);
+        }
         divider(ui);
-        if self.studio.selection.is_some() {
+        if self.doc.current().selection.is_some() {
+            if wide(
+                ui,
+                ic::SELECTION_SLASH,
+                "Deselect   ·   Ctrl+D",
+                Kind::Accent,
+            ) {
+                self.doc.select_pixels(None, "Deselect");
+            }
             if wide(ui, ic::SELECTION_INVERSE, "Invert selection", Kind::Solid) {
-                self.invert_selection(ui.ctx());
+                self.invert_selection();
             }
             if wide(ui, ic::CIRCLE_HALF, "Create layer mask", Kind::Solid) {
                 self.layer_action(studio::Command::Mask);
@@ -676,13 +674,15 @@ impl Editor {
             if wide(ui, ic::TRASH, "Clear selected pixels", Kind::Solid) {
                 self.clear_selection();
             }
-            if wide(ui, ic::SELECTION_SLASH, "Deselect", Kind::Ghost) {
-                self.studio.selection = None;
-            }
+        } else if self.tool == Tool::Wand {
+            hint(
+                ui,
+                "Click a color. Lower the tolerance to separate similar shades. Shift adds and Alt subtracts.",
+            );
         } else {
             hint(
                 ui,
-                "Select an area to limit painting, cut out pixels or create a mask. Press Ctrl+D to deselect.",
+                "Shift adds to the selection. Alt subtracts. Press Esc to deselect.",
             );
         }
     }

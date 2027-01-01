@@ -12,7 +12,11 @@ pub struct Studio {
     pub new_size: [u32; 2],
     pub transparent: bool,
     pub mask: bool,
-    pub selection: Option<(GrayImage, TextureHandle)>,
+    pub outline: Option<selection::Outline>,
+    pub mode: selection::Mode,
+    pub mark_mode: selection::Mode,
+    pub contiguous: bool,
+    pub wand_tolerance: i16,
     pub sample: Option<[f32; 2]>,
     pub pressure: Vec<f32>,
     pub use_force: bool,
@@ -39,7 +43,11 @@ impl Default for Studio {
             new_size: [1920, 1080],
             transparent: true,
             mask: false,
-            selection: None,
+            outline: None,
+            mode: Default::default(),
+            mark_mode: Default::default(),
+            contiguous: true,
+            wand_tolerance: 8,
             sample: None,
             pressure: Vec::new(),
             use_force: true,
@@ -88,6 +96,7 @@ pub fn demo() -> Document {
     if let Some(k) = engine::caption("ALPENGLOW", 157., [255; 3]) {
         imageops::overlay(&mut title, &k, 80, 813);
         lettering = Some(layers::TypeInfo {
+            font: fonts::default_name(),
             text: "ALPENGLOW".into(),
             color: [255; 3],
             size: 157,
@@ -153,13 +162,14 @@ impl Editor {
     }
     pub fn geometry_changed(&mut self) {
         self.view = Default::default();
-        self.studio.selection = None;
+        self.doc.consume_selection();
         self.studio.sample = None;
         self.studio.mask = false;
         self.crop = Default::default();
     }
     pub fn replace_document(&mut self, doc: Document) {
         self.doc = doc;
+        self.text_size = (self.doc.stack().dims().1 / 16).clamp(12, 100) as i16;
         self.original_texture = None;
         self.studio.cached = u64::MAX;
         self.geometry_changed();
@@ -168,49 +178,35 @@ impl Editor {
         self.notice = None;
     }
     pub fn save_project(&mut self, ctx: &Context, as_copy: bool) {
-        if (self.tool == Tool::Text && self.overlay.is_some()) || self.studio.transform != [100, 0]
-        {
-            self.toast("Apply the text or transform first, or press Esc to discard the preview.");
+        self.commit_text();
+        if self.studio.transform != [100, 0] {
+            self.toast("Apply the transform first, or press Esc to discard the preview.");
             return;
         }
-        let mut file = if as_copy {
-            None
+        if !as_copy && let Some(file) = self.doc.project.clone() {
+            self.write_project(ctx, file);
         } else {
-            self.doc.project.clone()
-        };
-        if file.is_none() {
-            let name = self.doc.name();
-            let stem = std::path::Path::new(&name)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy();
-            let Some(mut path) = rfd::FileDialog::new()
-                .set_title("Save Tintwake project")
-                .add_filter("Tintwake project", &["twake"])
-                .set_file_name(format!("{stem}.twake"))
-                .save_file()
-            else {
-                return;
-            };
-            if path.extension().is_none() {
-                path.set_extension("twake");
-                if path.exists() {
-                    self.dialog=Some(Dialog::Error("A project with this name exists. Choose it with the .twake extension to confirm replacement.".into()));
-                    return;
-                }
-            }
-            if !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("twake"))
-            {
-                self.dialog = Some(Dialog::Error(
-                    "Use the .twake extension for editable projects.".into(),
-                ));
-                return;
-            }
-            file = Some(path);
+            self.pick(ctx, Pick::Project);
         }
-        if let Some(path) = file {
+    }
+    pub fn write_project(&mut self, ctx: &Context, mut path: PathBuf) {
+        if path.extension().is_none() {
+            path.set_extension("twake");
+            if path.exists() {
+                self.dialog=Some(Dialog::Error("A project with this name exists. Choose it with the .twake extension to confirm replacement.".into()));
+                return;
+            }
+        }
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("twake"))
+        {
+            self.dialog = Some(Dialog::Error(
+                "Use the .twake extension for editable projects.".into(),
+            ));
+            return;
+        }
+        {
             let rev = self.doc.current().clone();
             self.run(ctx, "Saving layers", move || {
                 project::save(&rev, &path)
@@ -256,30 +252,25 @@ impl Editor {
         self.choose_tool(Tool::Move);
     }
     pub fn import_layer(&mut self, ctx: &Context) {
+        self.commit_text();
         if !self.room() {
             return;
         }
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Place image as layer")
-            .add_filter(
-                "Images",
-                &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"],
-            )
-            .pick_file()
-        {
-            let name = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .chars()
-                .take(80)
-                .collect::<String>();
-            self.run(ctx, "Placing image", move || {
-                document::load(&path)
-                    .map(|img| Output::Imported(img, name))
-                    .map_err(|e| e.to_string())
-            });
-        }
+        self.pick(ctx, Pick::Import);
+    }
+    pub fn load_layer(&mut self, ctx: &Context, path: PathBuf) {
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .take(80)
+            .collect::<String>();
+        self.run(ctx, "Placing image", move || {
+            document::load(&path)
+                .map(|img| Output::Imported(img, name))
+                .map_err(|e| e.to_string())
+        });
     }
     pub fn writable(&mut self) -> bool {
         let props = &self.doc.stack().selected().props;
@@ -294,9 +285,7 @@ impl Editor {
         }
     }
     pub fn layer_action(&mut self, cmd: Command) {
-        if self.studio.edit_type {
-            self.choose_tool(Tool::Move);
-        }
+        self.commit_text();
         self.studio.transform = [100, 0];
         use Command::*;
         let mut stack = self.doc.stack().clone();
@@ -389,8 +378,7 @@ impl Editor {
                     layer.mask = None;
                     "Remove mask"
                 } else {
-                    layer.add_mask(self.studio.selection.as_ref().map(|s| &s.0));
-                    self.studio.selection = None;
+                    layer.add_mask(self.doc.current().selection.as_deref());
                     self.choose_tool(Tool::Draw);
                     editing_mask = true;
                     "Add mask"
@@ -399,6 +387,9 @@ impl Editor {
         };
         self.studio.mask = editing_mask;
         self.doc.commit(stack, label, false);
+        if editing_mask {
+            self.doc.consume_selection()
+        }
     }
     pub fn layer_panel(&mut self, ui: &mut Ui, r: Rect) {
         use Command::*;
@@ -612,6 +603,7 @@ impl Editor {
                 }
             });
         if let Some(idx) = mask_target {
+            self.commit_text();
             self.doc.select(idx);
             self.choose_tool(Tool::Draw);
             self.studio.mask = true;
@@ -655,21 +647,18 @@ impl Editor {
 }
 
 impl Editor {
-    pub fn set_selection(&mut self, ctx: &Context, mask: GrayImage) {
-        let tex = texture(ctx, &paint::overlay(&mask), "selection");
-        self.studio.selection = Some((mask, tex));
-    }
-    pub fn invert_selection(&mut self, ctx: &Context) {
-        if let Some((mut mask, _)) = self.studio.selection.take() {
+    pub fn invert_selection(&mut self) {
+        if let Some(mask) = &self.doc.current().selection {
+            let mut mask = (**mask).clone();
             imageops::invert(&mut mask);
-            self.set_selection(ctx, mask);
+            self.doc.select_pixels(Some(mask), "Invert selection");
         }
     }
     pub fn clear_selection(&mut self) {
         if !self.writable() {
             return;
         }
-        let Some((mask, _)) = &self.studio.selection else {
+        let Some(mask) = &self.doc.current().selection else {
             self.toast("Select an area first.");
             return;
         };
@@ -688,7 +677,7 @@ impl Editor {
     pub fn copy_selection(&mut self, cut: bool) {
         let mut l = self.doc.stack().selected().clone();
         l.align();
-        if let Some((mask, _)) = &self.studio.selection {
+        if let Some(mask) = &self.doc.current().selection {
             for (px, m) in Arc::make_mut(&mut l.data).pixels_mut().zip(mask.pixels()) {
                 px[3] = (px[3] as u16 * m[0] as u16 / 255) as u8;
             }
@@ -705,8 +694,11 @@ impl Editor {
     }
     pub fn paste_selection(&mut self) {
         if let Some(data) = &self.studio.clipboard {
+            let id = self.doc.current().id;
             self.place((**data).clone(), "Pasted selection");
-            self.studio.selection = None;
+            if id != self.doc.current().id {
+                self.doc.consume_selection()
+            }
         } else {
             self.toast("Use Ctrl+C to copy an area in Tintwake.");
         }
@@ -720,7 +712,7 @@ impl Editor {
         let end = *path.last().unwrap();
         let dims = self.doc.stack().dims();
         let (w, h) = dims;
-        let source = &*self.doc.current().pixels;
+
         let x = (start[0] as u32).min(w - 1);
         let y = (start[1] as u32).min(h - 1);
         let mut active = self.doc.stack().selected().clone();
@@ -731,7 +723,18 @@ impl Editor {
                 active.align();
                 paint::flood(&active.data, x, y, self.studio.tolerance)
             }
-            Tool::Wand => paint::flood(source, x, y, self.studio.tolerance),
+            Tool::Wand => {
+                self.wand(
+                    selection::Seed {
+                        x,
+                        y,
+                        mode: self.studio.mark_mode,
+                    },
+                    false,
+                );
+                ctx.request_repaint();
+                return;
+            }
             Tool::Gradient => GrayImage::from_pixel(w, h, Luma([255])),
             Tool::Draw | Tool::Erase | Tool::Clone | Tool::Heal => paint::ribbon(
                 dims,
@@ -742,17 +745,25 @@ impl Editor {
             ),
             _ => return,
         };
-        if matches!(self.tool, Tool::Select | Tool::Lasso | Tool::Wand) {
-            if !coverage.iter().any(|&v| v > 0) {
-                self.studio.selection = None;
-                return;
-            }
+        if matches!(self.tool, Tool::Select | Tool::Lasso) {
             let mask = if self.studio.feather > 0 {
                 imageops::blur(&coverage, self.studio.feather as f32)
             } else {
                 coverage
             };
-            self.set_selection(ctx, mask);
+            let result = self
+                .studio
+                .mark_mode
+                .combine(self.doc.current().selection.as_deref(), mask);
+            self.doc.select_pixels(
+                Some(result),
+                if self.tool == Tool::Select {
+                    "Marquee"
+                } else {
+                    "Lasso"
+                },
+            );
+            ctx.request_repaint();
             return;
         }
         if !self.writable() {
@@ -769,7 +780,7 @@ impl Editor {
             end,
             source: &self.doc.current().pixels,
             sample: self.studio.sample,
-            selection: self.studio.selection.as_ref().map(|s| &s.0),
+            selection: self.doc.current().selection.as_deref(),
             mask_mode: self.studio.mask,
         };
         if !self.studio.mask {

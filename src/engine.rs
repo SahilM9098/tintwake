@@ -1,5 +1,5 @@
 //! Photo operations in straight-alpha, 8-bit RGBA. Preview and export share this pipeline.
-use ab_glyph::{Font, FontRef, ScaleFont, point};
+use ab_glyph::{Font, ScaleFont, point};
 use image::{Rgba, RgbaImage, imageops};
 use rayon::prelude::*;
 
@@ -136,9 +136,14 @@ pub fn mix(pixel: &mut Rgba<u8>, ink: [u8; 3], alpha: f32) {
 
 pub const BOLD: &[u8] = include_bytes!("../assets/Lato-Bold.ttf");
 
-/// Rasterize a centered caption as a transparent overlay for both preview and export.
-pub fn caption(text: &str, size: f32, ink: [u8; 3]) -> Option<RgbaImage> {
-    let font = FontRef::try_from_slice(BOLD).ok()?.into_scaled(size);
+/// Keep the ink bounds separate from the line origin. Inserting a descender
+/// must not shift the rest of the line as the user types.
+fn layout_caption(
+    text: &str,
+    size: f32,
+    name: &str,
+) -> Option<(ab_glyph::Rect, Vec<ab_glyph::OutlinedGlyph>)> {
+    let font = crate::fonts::face(name).into_scaled(size);
     let mut x = 0.;
     let mut prev = None;
     let mut glyphs = Vec::new();
@@ -162,6 +167,19 @@ pub fn caption(text: &str, size: f32, ink: [u8; 3]) -> Option<RgbaImage> {
         rect.max.x = rect.max.x.max(r.max.x);
         rect.max.y = rect.max.y.max(r.max.y);
     }
+    Some((rect, glyphs))
+}
+
+pub fn ink_bounds(text: &str, size: f32, name: &str) -> Option<ab_glyph::Rect> {
+    layout_caption(text, size, name).map(|(bounds, _)| bounds)
+}
+
+pub fn caption(text: &str, size: f32, ink: [u8; 3]) -> Option<RgbaImage> {
+    caption_with_font(text, size, ink, crate::fonts::DEFAULT)
+}
+
+pub fn caption_with_font(text: &str, size: f32, ink: [u8; 3], name: &str) -> Option<RgbaImage> {
+    let (rect, glyphs) = layout_caption(text, size, name)?;
     let mut out = RgbaImage::new(rect.width() as u32, rect.height() as u32);
     for g in glyphs {
         let origin = g.px_bounds().min;
