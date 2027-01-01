@@ -445,10 +445,10 @@ impl Editor {
                     )
                     .on_hover_cursor(CursorIcon::PointingHand);
                 if res.clicked() {
-                    self.color = c;
+                    self.color[..3].copy_from_slice(&c);
                 }
                 ui.painter().circle_filled(pos, 9.5, rgb(c[0], c[1], c[2]));
-                if c == self.color || res.hovered() {
+                if c == self.color[..3] || res.hovered() {
                     ui.painter()
                         .circle_stroke(pos, 12., Stroke::new(1.5_f32, GREEN));
                 }
@@ -456,10 +456,7 @@ impl Editor {
             ui.horizontal(|ui| {
                 self.palette
                     .button(ui, color_wheel::Slot::Foreground, self.color);
-                ui.label(format!(
-                    "#{:02X}{:02X}{:02X}",
-                    self.color[0], self.color[1], self.color[2]
-                ));
+                ui.label(color_wheel::hex(self.color));
             });
             divider(ui);
         }

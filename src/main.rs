@@ -38,6 +38,9 @@ use widgets::*;
 const LOGO: &[u8] = include_bytes!("../assets/tintwake.png");
 const SAMPLE: &[u8] = include_bytes!("../assets/Alpenglow.png");
 
+/// Straight (unassociated) RGBA. Transparent colors retain their RGB channels.
+type Rgba8 = [u8; 4];
+
 fn main() -> eframe::Result<()> {
     let icon = eframe::icon_data::from_png_bytes(LOGO).expect("bundled icon");
     let options = eframe::NativeOptions {
@@ -148,6 +151,7 @@ struct Preview {
     bins: Histogram,
 
     detail: Option<canvas::Detail>,
+    brush: Option<canvas::BrushPreview>,
 }
 
 impl Preview {
@@ -168,6 +172,7 @@ impl Preview {
             bins,
 
             detail: None,
+            brush: None,
         }
     }
     fn refresh(&mut self, ctx: &Context, source: &Arc<RgbaImage>, grade: Grade) {
@@ -195,7 +200,7 @@ struct Editor {
     crop: canvas::Crop,
     stroke: Vec<[f32; 2]>,
     brush_size: i16,
-    color: [u8; 3],
+    color: Rgba8,
     palette: color_wheel::Palette,
     text: String,
     text_size: i16,
@@ -261,7 +266,7 @@ impl Editor {
             crop: Default::default(),
             stroke: vec![],
             brush_size: 24,
-            color: [255; 3],
+            color: [255; 4],
             palette: Default::default(),
             text: String::new(),
             font_name: fonts::default_name(),
@@ -288,6 +293,7 @@ impl Editor {
         self.studio.edit_type = false;
         self.tool = tool;
         self.stroke.clear();
+        self.preview.brush = None;
         self.studio.pressure.clear();
         self.arrange.cancel();
         self.studio.transform = [100, 0];

@@ -22,7 +22,7 @@ pub struct Studio {
     pub pressure: Vec<f32>,
     pub use_force: bool,
     pub transform: [i16; 2],
-    pub secondary: [u8; 3],
+    pub secondary: Rgba8,
     pub opacity: i16,
     pub hardness: i16,
     pub tolerance: i16,
@@ -52,7 +52,7 @@ impl Default for Studio {
             pressure: Vec::new(),
             use_force: true,
             transform: [100, 0],
-            secondary: [23, 27, 39],
+            secondary: [23, 27, 39, 255],
             opacity: 100,
             hardness: 85,
             tolerance: 28,
@@ -88,6 +88,7 @@ fn sample_text(
         font: fonts::default_name(),
         size,
         color,
+        alpha: 255,
         center: [
             (x as f32 + glyphs.width() as f32 * 0.5) / w as f32,
             (y as f32 + glyphs.height() as f32 * 0.5) / h as f32,
@@ -789,6 +790,14 @@ impl Editor {
         let Some(&start) = path.first() else {
             return;
         };
+        // Invisible ink must not rasterize a type layer or create a history entry.
+        if !self.studio.mask
+            && self.color[3] == 0
+            && (matches!(self.tool, Tool::Draw | Tool::Shape | Tool::Fill)
+                || self.tool == Tool::Gradient && self.studio.secondary[3] == 0)
+        {
+            return;
+        }
         let end = *path.last().unwrap();
         let dims = self.doc.stack().dims();
         let (w, h) = dims;

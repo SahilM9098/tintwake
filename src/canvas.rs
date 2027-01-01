@@ -18,6 +18,80 @@ pub struct Detail {
     tex: TextureHandle,
 }
 
+// Combine overlapping dabs into one mask before tinting. Only upload the
+// changed portion on each drag event. The committed stroke stays full size.
+pub struct BrushPreview {
+    coverage: ColorImage,
+    tex: TextureHandle,
+    scale: f32,
+    samples: usize,
+    settings: (i16, i16),
+}
+impl BrushPreview {
+    fn new(ctx: &Context, (w, h): (u32, u32), settings: (i16, i16)) -> Self {
+        let limit = ctx.input(|i| i.max_texture_side).min(1600) as f32;
+        let scale = (limit / w.max(h) as f32).min(1.);
+        let size = [w, h].map(|n| (n as f32 * scale).ceil() as usize);
+        let coverage = ColorImage::filled(size, Color32::TRANSPARENT);
+        let tex = ctx.load_texture("Brush coverage", coverage.clone(), TextureOptions::LINEAR);
+        Self {
+            coverage,
+            tex,
+            scale,
+            samples: 0,
+            settings,
+        }
+    }
+
+    fn extend(&mut self, path: &[[f32; 2]], pressure: &[f32], selection: Option<&GrayImage>) {
+        if path.len() <= self.samples {
+            return;
+        }
+        let start = self.samples.saturating_sub(1);
+        let scale = self.scale;
+        let points: Vec<_> = path[start..]
+            .iter()
+            .map(|pt| pt.map(|n| n * scale))
+            .collect();
+        self.samples = path.len();
+        let [w, h] = self.coverage.size.map(|v| v as u32);
+        let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+        let (diameter, hardness) = self.settings;
+        paint::brush_coverage(
+            (w, h),
+            &points,
+            pressure.get(start..).unwrap_or_default(),
+            diameter as f32 * scale,
+            hardness,
+            |x, y, a| {
+                let pixel = &mut self.coverage[(x as usize, y as usize)];
+                if a <= pixel.a() {
+                    return;
+                }
+                let weight = selection.map_or(a, |mask| {
+                    let sx = ((x as f32 + 0.5) / scale) as u32;
+                    let sy = ((y as f32 + 0.5) / scale) as u32;
+                    let s = mask[(sx.min(mask.width() - 1), sy.min(mask.height() - 1))][0];
+                    ((a as u16 * s as u16 + 127) / 255) as u8
+                });
+                if weight > pixel.a() {
+                    *pixel = Color32::from_white_alpha(weight);
+                    left = left.min(x);
+                    top = top.min(y);
+                    right = right.max(x + 1);
+                    bottom = bottom.max(y + 1);
+                }
+            },
+        );
+        if right > left {
+            let pos = [left as usize, top as usize];
+            let size = [(right - left) as usize, (bottom - top) as usize];
+            let patch = self.coverage.region_by_pixels(pos, size);
+            self.tex.set_partial(pos, patch, TextureOptions::LINEAR);
+        }
+    }
+}
+
 fn corners(r: Rect) -> [Pos2; 4] {
     [
         r.left_top(),
@@ -140,22 +214,7 @@ impl Crop {
 }
 
 fn checkerboard(p: &Painter, r: Rect) {
-    let r = r.intersect(p.clip_rect());
-    let mut mesh = Mesh::default();
-    p.rect_filled(r, 0, rgb(64, 68, 73));
-    let cell = 13.;
-    for y in 0..(r.height() / cell).ceil() as i32 {
-        for x in (y % 2..(r.width() / cell).ceil() as i32).step_by(2) {
-            let square = rect(
-                r.left() + x as f32 * cell,
-                r.top() + y as f32 * cell,
-                cell,
-                cell,
-            );
-            mesh.add_colored_rect(square.intersect(r), rgb(87, 91, 96));
-        }
-    }
-    p.add(Shape::mesh(mesh));
+    checks(p, r, 13., rgb(64, 68, 73), rgb(87, 91, 96));
 }
 
 impl Editor {
@@ -355,7 +414,7 @@ impl Editor {
                         } else if self.tool == Tool::Pick || (alt && self.tool == Tool::Draw) {
                             let px = self.doc.current().pixels
                                 [((pt[0] as u32).min(w - 1), (pt[1] as u32).min(h - 1))];
-                            self.color = [px[0], px[1], px[2]];
+                            self.color = px.0;
                             if self.tool == Tool::Pick {
                                 self.choose_tool(Tool::Draw);
                             }
@@ -363,6 +422,7 @@ impl Editor {
                             self.studio.mark_mode =
                                 self.studio.mode.with_modifiers(ui.input(|i| i.modifiers));
                             self.stroke = vec![pt];
+                            self.preview.brush = None;
                             self.studio.pressure = vec![self.studio.force];
                         }
                     }
@@ -426,11 +486,32 @@ impl Editor {
                     inside.circle_filled(a, 4., TEXT);
                     inside.circle_filled(b, 4., GREEN);
                 }
+                Tool::Draw
+                    if !self.studio.mask && (self.color[3] < 255 || self.studio.opacity < 100) =>
+                {
+                    if self.color[3] > 0 {
+                        let settings = (self.brush_size, self.studio.hardness);
+                        let preview = &mut self.preview.brush;
+                        if preview.as_ref().is_some_and(|b| b.settings != settings) {
+                            *preview = None;
+                        }
+                        let brush = preview
+                            .get_or_insert_with(|| BrushPreview::new(ui.ctx(), (w, h), settings));
+                        brush.extend(
+                            &self.stroke,
+                            &self.studio.pressure,
+                            self.doc.current().selection.as_deref(),
+                        );
+                        let color = color_wheel::color(self.color)
+                            .gamma_multiply(self.studio.opacity as f32 * 0.01);
+                        inside.image(brush.tex.id(), img, UV, color);
+                    }
+                }
                 Tool::Draw | Tool::Erase | Tool::Clone | Tool::Heal => {
                     let color = if self.tool == Tool::Erase || self.studio.mask {
                         Color32::GRAY
                     } else if self.tool == Tool::Draw {
-                        rgb(self.color[0], self.color[1], self.color[2])
+                        color_wheel::color(self.color)
                     } else {
                         GREEN.gamma_multiply(0.45)
                     };
@@ -447,6 +528,7 @@ impl Editor {
                 _ => {}
             }
             if !ui.input(|i| i.pointer.primary_down()) {
+                self.preview.brush = None;
                 self.finish_mark(ui.ctx());
             }
         }
@@ -526,6 +608,23 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translucent_brush_preview_counts_overlaps_only_once() {
+        let ctx = Context::default();
+        let path = [[8., 11.], [92., 10.], [8., 11.], [98., 53.]];
+        let pressure = [1., 0.2, 1., 0.5];
+        let dims = (100, 54);
+        let mut preview = BrushPreview::new(&ctx, dims, (17, 55));
+        let mask = GrayImage::from_pixel(100, 54, Luma([128]));
+        for n in 1..=path.len() {
+            preview.extend(&path[..n], &pressure[..n], Some(&mask));
+        }
+        let expected = paint::ribbon(dims, &path, &pressure, 17, 55);
+        for (px, covered) in preview.coverage.pixels.iter().zip(expected.pixels()) {
+            assert_eq!(px.a(), (covered[0] as f32 * 128. / 255.).round() as u8);
+        }
+    }
+
     #[test]
     fn crop_and_coordinate_mapping() {
         let mut c = Crop::default();

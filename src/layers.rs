@@ -22,15 +22,28 @@ pub const MODES: [&str; 12] = [
 pub const MAX_STACK_PIXELS: u64 = 96_000_000;
 pub const MAX_LAYERS: usize = 96;
 
+fn opaque() -> u8 {
+    255
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TypeInfo {
     #[serde(default = "crate::fonts::default_name")]
     pub font: String,
     pub text: String,
     pub color: [u8; 3],
+    #[serde(default = "opaque")]
+    pub alpha: u8,
     pub size: i16,
     pub center: [f32; 2],
 }
+impl TypeInfo {
+    pub fn rgba(&self) -> crate::Rgba8 {
+        let [r, g, b] = self.color;
+        [r, g, b, self.alpha]
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Properties {
     #[serde(default)]

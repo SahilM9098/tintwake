@@ -10,7 +10,7 @@ pub struct Inline {
     cursor: Option<usize>,
     drag: Option<Gesture>,
     quick: bool,
-    cached: Option<(String, i16, [u8; 3], TextureHandle)>,
+    cached: Option<(String, i16, Rgba8, TextureHandle)>,
 }
 
 impl Inline {
@@ -220,9 +220,9 @@ impl Editor {
         self.choose_tool(Tool::Text);
         self.studio.edit_type = true;
         self.text_size = info.size;
+        self.color = info.rgba();
         self.font_name = info.font;
         self.text = info.text;
-        self.color = info.color;
         self.inline = Some(Inline::new(origin, cursor));
     }
     pub fn commit_text(&mut self) {
@@ -247,7 +247,7 @@ impl Editor {
                     info.font == self.font_name
                         && info.size == self.text_size
                         && info.text == self.text
-                        && info.color == self.color
+                        && info.rgba() == self.color
                         && ((info.center[0] - center[0]) * w as f32 + off[0] as f32).abs() < 0.01
                         && ((info.center[1] - center[1]) * h as f32 + off[1] as f32).abs() < 0.01
                 });
@@ -278,11 +278,13 @@ impl Editor {
                 } else {
                     stack.insert(Layer::new(self.text.clone(), Arc::new(data)));
                 }
+                let [r, g, b, alpha] = self.color;
                 stack.selected_mut().props.lettering = Some(layers::TypeInfo {
                     text: self.text.clone(),
                     font: self.font_name.clone(),
                     size: self.text_size,
-                    color: self.color,
+                    color: [r, g, b],
+                    alpha,
                     center,
                 });
                 self.doc.commit(
@@ -581,6 +583,49 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changing_just_text_alpha_updates_pixels_and_remains_editable() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut editor = Editor::new(&ctx, None);
+        let index = editor.doc.stack().active;
+        let before = editor.doc.stack().selected().data.clone();
+        let revision = editor.doc.cursor;
+        editor.edit_existing(index, None);
+        editor.color[3] = 102;
+        editor.commit_text();
+        let after = &editor.doc.stack().selected().data;
+        assert_eq!(after.pixels().map(|px| px[3]).max(), Some(102));
+        for (old, new) in before.pixels().zip(after.pixels()) {
+            assert_eq!(new[3], (old[3] as f32 * 0.4).round() as u8);
+        }
+        editor.reset_colors();
+        editor.edit_existing(index, None);
+        assert_eq!(editor.color[3], 102);
+        editor.commit_text();
+        assert_eq!(editor.doc.cursor, revision + 1);
+        editor.jump(revision);
+        assert_eq!(
+            editor
+                .doc
+                .stack()
+                .selected()
+                .props
+                .lettering
+                .as_ref()
+                .unwrap()
+                .alpha,
+            255
+        );
+        editor.jump(revision + 1);
+        editor.choose_tool(Tool::Draw);
+        editor.color[3] = 0;
+        editor.stroke.push([10., 10.]);
+        editor.finish_mark(&ctx);
+        assert_eq!(editor.doc.cursor, revision + 1);
+        assert!(editor.doc.stack().selected().props.lettering.is_some());
+    }
+
     #[test]
     fn resizing_keeps_opposite_handle_fixed() {
         let origin = pos2(30., 50.);

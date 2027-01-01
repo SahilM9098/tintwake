@@ -181,6 +181,7 @@ mod tests {
             size: 30,
             center: [0.4, 0.7],
             color: [10, 20, 30],
+            alpha: 114,
         });
         stack.guides.push(crate::arrange::Guide {
             axis: 0,
@@ -220,6 +221,11 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(info.text, "Hello");
+        assert_eq!(info.rgba(), [10, 20, 30, 114]);
+        let mut legacy = serde_json::to_value(info).unwrap();
+        legacy.as_object_mut().unwrap().remove("alpha");
+        let legacy: crate::layers::TypeInfo = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.rgba(), [10, 20, 30, 255]);
         assert_eq!(info.font, crate::fonts::REGULAR);
         assert_eq!(info.center, [0.4, 0.7]);
         std::fs::write(&p, b"TINTWAKE\x01\xff\xff\xff\xff").unwrap();

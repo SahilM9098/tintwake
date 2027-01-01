@@ -174,22 +174,33 @@ pub fn ink_bounds(text: &str, size: f32, name: &str) -> Option<ab_glyph::Rect> {
     layout_caption(text, size, name).map(|(bounds, _)| bounds)
 }
 
-pub fn caption(text: &str, size: f32, ink: [u8; 3]) -> Option<RgbaImage> {
-    caption_with_font(text, size, ink, crate::fonts::DEFAULT)
+pub fn caption(text: &str, size: f32, [r, g, b]: [u8; 3]) -> Option<RgbaImage> {
+    caption_with_font(text, size, [r, g, b, 255], crate::fonts::DEFAULT)
 }
 
-pub fn caption_with_font(text: &str, size: f32, ink: [u8; 3], name: &str) -> Option<RgbaImage> {
+pub fn caption_with_font(
+    text: &str,
+    size: f32,
+    [r, g, b, alpha]: crate::Rgba8,
+    name: &str,
+) -> Option<RgbaImage> {
     let (rect, glyphs) = layout_caption(text, size, name)?;
     let mut out = RgbaImage::new(rect.width() as u32, rect.height() as u32);
-    for g in glyphs {
-        let origin = g.px_bounds().min;
-        g.draw(|gx, gy, a| {
+    for glyph in glyphs {
+        let origin = glyph.px_bounds().min;
+        glyph.draw(|gx, gy, a| {
             let px = gx + (origin.x - rect.min.x) as u32;
             let py = gy + (origin.y - rect.min.y) as u32;
             if let Some(p) = out.get_pixel_mut_checked(px, py) {
-                mix(p, ink, a);
+                mix(p, [r, g, b], a);
             }
         });
+    }
+    // Tint the combined coverage once, including where glyphs overlap.
+    if alpha != 255 {
+        for p in out.pixels_mut() {
+            p[3] = ((u16::from(p[3]) * u16::from(alpha) + 127) / 255) as u8;
+        }
     }
     Some(out)
 }

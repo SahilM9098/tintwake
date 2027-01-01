@@ -90,6 +90,24 @@ pub fn setup(ctx: &Context) {
     ctx.set_style(style);
 }
 
+pub fn checks(p: &Painter, r: Rect, cell: f32, dark: Color32, light: Color32) {
+    let r = r.intersect(p.clip_rect());
+    let mut mesh = Mesh::default();
+    p.rect_filled(r, 0, dark);
+    for y in 0..(r.height() / cell).ceil() as i32 {
+        for x in (y % 2..(r.width() / cell).ceil() as i32).step_by(2) {
+            let square = rect(
+                r.left() + x as f32 * cell,
+                r.top() + y as f32 * cell,
+                cell,
+                cell,
+            );
+            mesh.add_colored_rect(square.intersect(r), light);
+        }
+    }
+    p.add(Shape::mesh(mesh));
+}
+
 pub fn icon(p: &Painter, center: Pos2, text: &str, size: f32, color: Color32) {
     p.text(
         center,

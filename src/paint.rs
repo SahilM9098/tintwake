@@ -1,4 +1,4 @@
-use crate::{Tool, engine::mix, layers::Layer};
+use crate::{Rgba8, Tool, engine::mix, layers::Layer};
 use image::{GrayImage, Luma, Rgba, RgbaImage};
 use std::{collections::VecDeque, sync::Arc};
 
@@ -104,38 +104,56 @@ pub fn shape((w, h): (u32, u32), a: [f32; 2], b: [f32; 2], ellipse: bool) -> Gra
 }
 
 pub fn ribbon(
-    (w, h): (u32, u32),
+    dims: (u32, u32),
     path: &[[f32; 2]],
     pressure: &[f32],
     diameter: i16,
     hardness: i16,
 ) -> GrayImage {
-    let mut out = GrayImage::new(w, h);
+    let mut out = GrayImage::new(dims.0, dims.1);
+    brush_coverage(
+        dims,
+        path,
+        pressure,
+        diameter as f32,
+        hardness,
+        |x, y, a| {
+            let v = &mut out[(x, y)][0];
+            *v = (*v).max(a);
+        },
+    );
+    out
+}
+
+pub fn brush_coverage(
+    (w, h): (u32, u32),
+    path: &[[f32; 2]],
+    pressure: &[f32],
+    diameter: f32,
+    hardness: i16,
+    mut stamp: impl FnMut(u32, u32, u8),
+) {
     for (i, &[bx, by]) in path.iter().enumerate() {
         let prev = i.saturating_sub(1);
         let [ax, ay] = path[prev];
         let (dx, dy) = (bx - ax, by - ay);
-        let n = (dx.hypot(dy) / (diameter as f32 * 0.08).max(0.6))
-            .ceil()
-            .max(1.) as u32;
+        let n = (dx.hypot(dy) / (diameter * 0.08).max(0.6)).ceil().max(1.) as u32;
         for j in 1..=n {
             let t = j as f32 / n as f32;
             let (cx, cy) = (ax + dx * t, ay + dy * t);
             let force = |i: usize| pressure.get(i).copied().unwrap_or(1.).clamp(0.05, 1.);
-            let r = (diameter as f32 * 0.5 * (force(prev) * (1. - t) + force(i) * t)).max(0.5);
+            let r = (diameter * 0.5 * (force(prev) * (1. - t) + force(i) * t)).max(0.5);
             let falloff = (r * (1. - hardness as f32 * 0.01)).max(1.);
             for y in (cy - r - 1.) as u32..((cy + r + 1.) as u32).min(h) {
                 for x in (cx - r - 1.) as u32..((cx + r + 1.) as u32).min(w) {
                     let dist =
                         ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
                     let a = ((r + 0.5 - dist) / falloff).clamp(0., 1.);
-                    let v = &mut out[(x, y)][0];
-                    *v = (*v).max((255. * a) as u8);
+                    stamp(x, y, (255. * a) as u8);
                 }
             }
         }
     }
-    out
 }
 
 fn local_tone(img: &RgbaImage, x: i32, y: i32, r: i32) -> [f32; 3] {
@@ -156,8 +174,8 @@ fn local_tone(img: &RgbaImage, x: i32, y: i32, r: i32) -> [f32; 3] {
 
 pub struct Paint<'a> {
     pub tool: Tool,
-    pub ink: [u8; 3],
-    pub end_color: [u8; 3],
+    pub ink: Rgba8,
+    pub end_color: Rgba8,
     pub opacity: i16,
     pub diameter: i16,
     pub start: [f32; 2],
@@ -184,6 +202,7 @@ impl Paint<'_> {
         };
         let mut data = mask.is_none().then(|| Arc::make_mut(&mut layer.data));
         let opacity = self.opacity as f32 / 100.;
+        let [r, g, b, ink_alpha] = self.ink;
         for (x, y, weight) in coverage.enumerate_pixels() {
             if weight[0] == 0 {
                 continue;
@@ -224,12 +243,20 @@ impl Paint<'_> {
                     let t = (((x as f32 - self.start[0]) * dx + (y as f32 - self.start[1]) * dy)
                         / len)
                         .clamp(0., 1.);
-                    let ink = std::array::from_fn(|i| {
-                        (self.ink[i] as f32 * (1. - t) + self.end_color[i] as f32 * t).round() as u8
-                    });
-                    mix(p, ink, alpha);
+                    // Interpolate premultiplied colors so fading to a transparent
+                    // stop can't pull its hidden RGB into the visible gradient.
+                    let a = ink_alpha as f32 * (1. - t);
+                    let b = self.end_color[3] as f32 * t;
+                    let total = a + b;
+                    if total > 0. {
+                        let ink = std::array::from_fn(|i| {
+                            ((self.ink[i] as f32 * a + self.end_color[i] as f32 * b) / total)
+                                .round() as u8
+                        });
+                        mix(p, ink, alpha * total / 255.);
+                    }
                 }
-                _ => mix(p, self.ink, alpha),
+                _ => mix(p, [r, g, b], alpha * ink_alpha as f32 / 255.),
             }
         }
     }
@@ -267,8 +294,8 @@ mod tests {
         let mut layer = Layer::blank("Retouch", dims);
         let mut op = Paint {
             tool: Tool::Clone,
-            ink: [0; 3],
-            end_color: [0; 3],
+            ink: [0; 4],
+            end_color: [0; 4],
             opacity: 100,
             diameter: 10,
             start: [23., 8.],
@@ -298,6 +325,64 @@ mod tests {
         assert_eq!(layer.data[(23, 8)][3], 0);
     }
     #[test]
+    fn ink_alpha_combines_with_coverage_selection_and_tool_opacity_once() {
+        let source = RgbaImage::new(3, 1);
+        let mut coverage = GrayImage::from_pixel(3, 1, Luma([255]));
+        coverage[(1, 0)] = Luma([128]);
+        let mut mask = GrayImage::from_pixel(3, 1, Luma([255]));
+        mask[(1, 0)] = Luma([128]);
+        for tool in [Tool::Draw, Tool::Fill, Tool::Shape] {
+            let mut layer = Layer::blank("Paint", (3, 1));
+            let mut op = Paint {
+                tool,
+                ink: [250, 70, 10, 128],
+                end_color: [0; 4],
+                opacity: 50,
+                diameter: 3,
+                start: [0., 0.],
+                end: [2., 0.],
+                sample: None,
+                source: &source,
+                mask_mode: false,
+                selection: Some(&mask),
+            };
+            op.apply(&mut layer, &coverage);
+            assert_eq!(layer.data[(0, 0)], Rgba([250, 70, 10, 64]));
+            assert_eq!(layer.data[(1, 0)], Rgba([250, 70, 10, 16]));
+            op.ink = [0, 20, 255, 0];
+            op.apply(&mut layer, &coverage);
+            assert_eq!(layer.data[(0, 0)], Rgba([250, 70, 10, 64]));
+        }
+    }
+
+    #[test]
+    fn gradient_interpolates_alpha_without_a_color_fringe() {
+        let source = RgbaImage::new(3, 1);
+        let coverage = GrayImage::from_pixel(3, 1, Luma([255]));
+        let mut op = Paint {
+            tool: Tool::Gradient,
+            ink: [255, 100, 20, 255],
+            end_color: [0, 10, 255, 0],
+            opacity: 100,
+            diameter: 3,
+            start: [0., 0.],
+            end: [2., 0.],
+            sample: None,
+            source: &source,
+            mask_mode: false,
+            selection: None,
+        };
+        for _ in 0..2 {
+            let mut layer = Layer::blank("Fade", (3, 1));
+            op.apply(&mut layer, &coverage);
+            assert_eq!(layer.data[(0, 0)][3], op.ink[3]);
+            assert_eq!(layer.data[(1, 0)], Rgba([255, 100, 20, 128]));
+            assert_eq!(layer.data[(2, 0)][3], op.end_color[3]);
+            std::mem::swap(&mut op.ink, &mut op.end_color);
+        }
+    }
+
+    #[test]
     fn selected_gradient_preserves_other_pixels() {
         let dims = (30, 20);
         let mut layer = Layer::blank("Gradient", dims);
@@ -305,8 +390,8 @@ mod tests {
         let mask = shape(dims, [5., 0.], [20., 20.], false);
         let op = Paint {
             tool: Tool::Gradient,
-            ink: [0; 3],
-            end_color: [255; 3],
+            ink: [0, 0, 0, 255],
+            end_color: [255; 4],
             opacity: 100,
             diameter: 10,
             start: [5., 0.],
