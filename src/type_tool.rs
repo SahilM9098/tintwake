@@ -401,6 +401,7 @@ impl Editor {
             // A batch can include both the end of a font query and its Enter.
             // Never replay that batch into the canvas after closing the popup.
             if !session.quick
+                && !self.palette.active()
                 && !Popup::is_any_open(ctx)
                 && !ctx.input(|i| i.key_pressed(Key::Enter))
             {

@@ -11,7 +11,8 @@ Launch Tintwake to explore a four-layer sample. Click the title or the smaller *
 - **Compose** with 12 blend modes, layer masks, opacity, position, scale, rotation, flips, editable text, and layer reordering. The picture icon beside Layers imports an image into the current project. The plus button creates a transparent layer.
 - **Type** directly on the image with **T**. Click existing text to edit it. Search **Typeface** for a family or style. Drag the dotted border to move the line or one of its eight handles to resize. Press Enter to apply or Esc to cancel. Text already flattened into an image is part of its pixels.
 - **Select** with a rectangular or elliptical marquee, freehand lasso, or magic wand. Use Shift to add, Alt to subtract or both to intersect. The wand starts with connected colors at tolerance 8. Lower the tolerance to isolate similar shades or disable contiguous mode to match across the image. Adjust tolerance and feathering after the click to refine it. Undo and Redo include selections. Convert the selection into a mask with the half-circle button. In mask mode the brush hides pixels and the eraser reveals them.
-- **Paint** with adjustable size, hardness and opacity. Use the eyedropper, flood fill, two-color gradient and shape tools. Size follows pressure when the input backend supplies it. The two overlapping color swatches swap the foreground and background.
+- **Paint** with adjustable size, hardness and opacity. Use the eyedropper, flood fill, two-color gradient and shape tools. Size follows pressure when the input backend supplies it.
+- **Choose colors** from the [color wheel](docs/color-wheel.png). Click the front square on the toolbar for the foreground color or the exposed rear square for the background color. Drag on the color wheel to choose hue and saturation, then use the vertical strip for brightness. You can also enter hex or RGB values. Apply keeps the choice and adds it to the recent colors. Esc restores the original. The arrows swap the two colors. The background color is the second gradient stop.
 - **Retouch** with the clone stamp or healing brush. Click to sample, paint over the target, and Alt-click to pick a new source. Try this on a blank top layer. The tools sample the composite before global adjustments. The healing brush offsets sampled color using the local source and target tones.
 - **Adjust** exposure, contrast, highlights, shadows, saturation, warmth, tint, vignette, and a three-point tone curve. Inspect the RGB histogram and hold Space to compare with the initial image. Double-click a slider to reset it. Keep holding the mouse button to adjust the same slider as you move across other panels. Tone, layer opacity, effects and transform sliders use a reduced preview during drags. Releasing the mouse restores full-resolution processing. Each tone, opacity or effect drag adds at most one Undo step.
 
@@ -56,6 +57,7 @@ Canvases are limited to 48 megapixels and 16,384 pixels per side, with a maximum
 | Toggle rulers and guides | Ctrl+R |
 | Nudge 1 or 10 pixels | Arrow keys, Shift+Arrow keys |
 | Paint, erase, sample color | B, E, I |
+| Swap colors, reset to black and white | X, D |
 | Decrease or increase brush size | [ or ] |
 | Clone, heal | S, J |
 | Fill, gradient, shape, text | F, G, U, T |

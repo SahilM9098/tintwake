@@ -427,21 +427,13 @@ impl Editor {
             if self.tool == Tool::Gradient {
                 ui.horizontal(|ui| {
                     ui.label("End color");
-                    ui.color_edit_button_srgb(&mut self.studio.secondary);
+                    self.palette
+                        .button(ui, color_wheel::Slot::Background, self.studio.secondary);
                 });
                 hint(ui, "Drag across the canvas to set the gradient direction.");
             }
             heading(ui, ic::PALETTE, "Color");
-            let colors = [
-                [255, 255, 255],
-                [12, 15, 22],
-                [255, 101, 98],
-                [255, 181, 73],
-                [255, 235, 99],
-                [119, 231, 196],
-                [101, 168, 255],
-                [203, 144, 255],
-            ];
+            let colors = color_wheel::PRESETS;
             let (id, r) = ui.allocate_space(vec2(ui.available_width(), 32.));
             for (i, c) in colors.into_iter().enumerate() {
                 let pos = r.left_center() + vec2((i as f32 + 0.5) * r.width() / 8., 0.);
@@ -462,7 +454,8 @@ impl Editor {
                 }
             }
             ui.horizontal(|ui| {
-                ui.color_edit_button_srgb(&mut self.color);
+                self.palette
+                    .button(ui, color_wheel::Slot::Foreground, self.color);
                 ui.label(format!(
                     "#{:02X}{:02X}{:02X}",
                     self.color[0], self.color[1], self.color[2]

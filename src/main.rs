@@ -1,5 +1,6 @@
 mod arrange;
 mod canvas;
+mod color_wheel;
 mod fonts;
 mod free_transform;
 mod guides;
@@ -195,6 +196,7 @@ struct Editor {
     stroke: Vec<[f32; 2]>,
     brush_size: i16,
     color: [u8; 3],
+    palette: color_wheel::Palette,
     text: String,
     text_size: i16,
     font_name: String,
@@ -260,6 +262,7 @@ impl Editor {
             stroke: vec![],
             brush_size: 24,
             color: [255; 3],
+            palette: Default::default(),
             text: String::new(),
             font_name: fonts::default_name(),
             editor_font: fonts::default_name(),
@@ -502,6 +505,10 @@ impl Editor {
             } else if key(Key::Z) {
                 self.jump(self.doc.cursor.saturating_sub(1));
             }
+        } else if key(Key::X) {
+            self.swap_colors();
+        } else if key(Key::D) {
+            self.reset_colors();
         } else if self.tool == Tool::Move
             && matches!(
                 pressed,
@@ -725,21 +732,7 @@ impl Editor {
             icon(p, area.center(), glyph, 22., fg);
         }
         let y = r.top() + gap * 9. + 27.;
-        line(p, pos2(14., y - 7.), pos2(76., y - 7.));
-        for (i, col) in [self.studio.secondary, self.color].into_iter().enumerate() {
-            let off = if i == 0 { 14. } else { 0. };
-            let area = rect(21. + off, y + 6. + off, 31., 31.);
-            p.rect_filled(area.expand(2.), 5, RAIL);
-            p.rect_filled(area, 4, rgb(col[0], col[1], col[2]));
-            p.rect_stroke(area, 4, Stroke::new(1_f32, MUTED), StrokeKind::Inside);
-        }
-        if ui
-            .interact(rect(14., y, 65., 54.), ui.id().with("swap"), Sense::click())
-            .on_hover_text("Swap colors")
-            .clicked()
-        {
-            std::mem::swap(&mut self.color, &mut self.studio.secondary);
-        }
+        self.color_controls(ui, r, y);
         if action(
             ui,
             Rect::from_center_size(r.center_bottom() - vec2(0., 30.), vec2(42., 38.)),
@@ -830,6 +823,7 @@ impl Editor {
                                 ("Copy / Cut / Paste","Ctrl + C / X / V"),
                                 ("Deselect / Invert","Ctrl + D / Ctrl + I"),
                                 ("Brush size","[  /  ]"),
+                                ("Swap / Reset colors","X / D"),
                                 ("Show original","Hold Space"),
                                 ("Zoom / Pan","Scroll / Middle drag"),
                                 ("Fit / Actual size","0 / 1"),
@@ -906,6 +900,11 @@ impl eframe::App for Editor {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let was_busy = self.job.is_some();
         self.poll(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && self.palette.active() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.cancel_palette();
+            return;
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.commit_text();
         }
@@ -919,7 +918,7 @@ impl eframe::App for Editor {
             }
         }
         let available = self.job.is_none() && self.dialog.is_none();
-        if available && !was_busy && !slider_active(ctx) {
+        if available && !was_busy && !slider_active(ctx) && !self.palette.active() {
             if let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
             {
@@ -982,7 +981,11 @@ impl eframe::App for Editor {
                     );
                 }
             });
-        self.dialogs(ctx);
+        if self.palette.active() {
+            self.show_palette(ctx);
+        } else {
+            self.dialogs(ctx);
+        }
         end_slider_frame(ctx);
     }
 }
