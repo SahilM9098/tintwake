@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Tintwake
+GenericName=Image Editor
+Comment=Crop, retouch and annotate photos
+Exec=tintwake %f
+Icon=tintwake
+Terminal=false
+Categories=Graphics;2DGraphics;Photography;RasterGraphics;
+Keywords=photo;image;crop;resize;paint;
+MimeType=application/x-tintwake;image/png;image/jpeg;image/webp;image/bmp;image/gif;image/tiff;
+StartupWMClass=tintwake

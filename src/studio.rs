@@ -1,0 +1,792 @@
+use super::*;
+use crate::layers::MODES;
+
+struct Draft {
+    key: (u64, usize, [i16; 2], bool),
+    pixels: Arc<RgbaImage>,
+}
+pub struct Studio {
+    pub edit_type: bool,
+    draft: Option<Draft>,
+    pub name: String,
+    pub new_size: [u32; 2],
+    pub transparent: bool,
+    pub mask: bool,
+    pub selection: Option<(GrayImage, TextureHandle)>,
+    pub sample: Option<[f32; 2]>,
+    pub pressure: Vec<f32>,
+    pub use_force: bool,
+    pub start_offset: Option<[i32; 2]>,
+    pub transform: [i16; 2],
+    pub secondary: [u8; 3],
+    pub opacity: i16,
+    pub hardness: i16,
+    pub tolerance: i16,
+    pub feather: i16,
+    pub ellipse: bool,
+    pub force: f32,
+    pub clipboard: Option<Arc<RgbaImage>>,
+    thumbs: Vec<(std::sync::Weak<RgbaImage>, TextureHandle)>,
+    cached: u64,
+    sliding: bool,
+}
+impl Default for Studio {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            edit_type: false,
+            draft: None,
+            new_size: [1920, 1080],
+            transparent: true,
+            mask: false,
+            selection: None,
+            sample: None,
+            pressure: Vec::new(),
+            use_force: true,
+            start_offset: None,
+            transform: [100, 0],
+            secondary: [23, 27, 39],
+            opacity: 100,
+            hardness: 85,
+            tolerance: 28,
+            feather: 0,
+            ellipse: false,
+            force: 1.,
+            clipboard: None,
+            thumbs: vec![],
+            cached: u64::MAX,
+            sliding: false,
+        }
+    }
+}
+
+pub fn demo() -> Document {
+    let img = image::load_from_memory(SAMPLE)
+        .expect("bundled photo")
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    let mut stack = Stack::single(Arc::new(img));
+    stack.selected_mut().props.name = "Alpine meadow".into();
+    let tint = RgbaImage::from_fn(w, h, |_, y| {
+        let a = (((y as f32 / h as f32 - 0.53) * 2.45).clamp(0., 1.) * 200.) as u8;
+        Rgba([8, 21, 33, a])
+    });
+    stack.insert(Layer::new("Foreground shade", Arc::new(tint)));
+    let mut tag = RgbaImage::new(w, h);
+    let mint = [124, 246, 201];
+    for y in 765..769 {
+        for x in 85..153 {
+            tag[(x, y)] = Rgba([mint[0], mint[1], mint[2], 255]);
+        }
+    }
+    if let Some(k) = engine::caption("F I E L D   N O T E S      /      0 1", 30., mint) {
+        imageops::overlay(&mut tag, &k, 172, 756);
+    }
+    stack.insert(Layer::new("Series label", Arc::new(tag)));
+    let mut title = RgbaImage::new(w, h);
+    let mut lettering = None;
+    if let Some(k) = engine::caption("ALPENGLOW", 157., [255; 3]) {
+        imageops::overlay(&mut title, &k, 80, 813);
+        lettering = Some(layers::TypeInfo {
+            text: "ALPENGLOW".into(),
+            color: [255; 3],
+            size: 157,
+            center: [
+                (80. + k.width() as f32 * 0.5) / w as f32,
+                (813. + k.height() as f32 * 0.5) / h as f32,
+            ],
+        });
+    }
+    stack.insert(Layer::new("Alpenglow", Arc::new(title)));
+    stack.selected_mut().props.lettering = lettering;
+    let mut doc = Document::from_stack(stack, Grade::default(), Some("Alpenglow (sample)".into()));
+    doc.original = doc.stack().layers[0].data.clone();
+    doc
+}
+
+#[derive(Clone, Copy)]
+pub enum Command {
+    Blank,
+    Duplicate,
+    Up,
+    Down,
+    Merge,
+    Delete,
+    Mask,
+    Toggle(usize),
+    Lock(usize),
+    Rename,
+    Select(usize),
+}
+
+impl Editor {
+    pub fn refresh_photo(&mut self, ctx: &Context) {
+        let edit = self.doc.current();
+        let transform = self.studio.transform;
+        let hide = self.studio.edit_type;
+        if hide || transform != [100, 0] {
+            let key = (edit.id, edit.stack.active, transform, hide);
+            if self.studio.draft.as_ref().is_none_or(|d| d.key != key) {
+                let mut stack = edit.stack.clone();
+                if hide {
+                    stack.selected_mut().props.visible = false;
+                } else {
+                    stack.transform(
+                        Transform::Affine(transform[0] as f32 / 100., transform[1] as f32),
+                        false,
+                    );
+                }
+                self.studio.draft = Some(Draft {
+                    key,
+                    pixels: stack.composite(),
+                });
+            }
+            self.preview
+                .refresh(ctx, &self.studio.draft.as_ref().unwrap().pixels, edit.grade);
+        } else {
+            self.studio.draft = None;
+            self.preview.refresh(ctx, &edit.pixels, edit.grade);
+        }
+    }
+    pub fn toast(&mut self, message: impl Into<String>) {
+        self.notice = Some((message.into(), Instant::now()));
+    }
+    pub fn geometry_changed(&mut self) {
+        self.view = Default::default();
+        self.studio.selection = None;
+        self.studio.sample = None;
+        self.studio.mask = false;
+        self.crop = Default::default();
+    }
+    pub fn replace_document(&mut self, doc: Document) {
+        self.doc = doc;
+        self.original_texture = None;
+        self.studio.cached = u64::MAX;
+        self.geometry_changed();
+        self.choose_tool(Tool::Move);
+        self.text.clear();
+        self.notice = None;
+    }
+    pub fn save_project(&mut self, ctx: &Context, as_copy: bool) {
+        if (self.tool == Tool::Text && self.overlay.is_some()) || self.studio.transform != [100, 0]
+        {
+            self.toast("Apply the text or transform first, or press Esc to discard the preview.");
+            return;
+        }
+        let mut file = if as_copy {
+            None
+        } else {
+            self.doc.project.clone()
+        };
+        if file.is_none() {
+            let name = self.doc.name();
+            let stem = std::path::Path::new(&name)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let Some(mut path) = rfd::FileDialog::new()
+                .set_title("Save Tintwake project")
+                .add_filter("Tintwake project", &["twake"])
+                .set_file_name(format!("{stem}.twake"))
+                .save_file()
+            else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("twake");
+                if path.exists() {
+                    self.dialog=Some(Dialog::Error("A project with this name exists. Choose it with the .twake extension to confirm replacement.".into()));
+                    return;
+                }
+            }
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("twake"))
+            {
+                self.dialog = Some(Dialog::Error(
+                    "Use the .twake extension for editable projects.".into(),
+                ));
+                return;
+            }
+            file = Some(path);
+        }
+        if let Some(path) = file {
+            let rev = self.doc.current().clone();
+            self.run(ctx, "Saving layers", move || {
+                project::save(&rev, &path)
+                    .map(|()| Output::Project(path))
+                    .map_err(|e| format!("Project save failed. {e}"))
+            });
+        }
+    }
+    pub fn room(&mut self) -> bool {
+        let valid = Stack::fits(self.doc.stack().layers.len() + 1, self.doc.stack().dims());
+        if !valid {
+            self.toast("Layer limit reached. Merge layers or reduce the canvas size.");
+        }
+        valid
+    }
+    pub fn place(&mut self, img: RgbaImage, name: &str) {
+        if !self.room() {
+            return;
+        }
+        let (w, h) = self.doc.stack().dims();
+        let f = (w as f32 / img.width() as f32)
+            .min(h as f32 / img.height() as f32)
+            .min(1.);
+        let mut layer = RgbaImage::new(w, h);
+        let img = if f < 1. {
+            engine::resize(
+                &img,
+                ((img.width() as f32 * f) as u32).clamp(1, w),
+                ((img.height() as f32 * f) as u32).clamp(1, h),
+            )
+        } else {
+            img
+        };
+        imageops::overlay(
+            &mut layer,
+            &img,
+            ((w - img.width()) / 2) as i64,
+            ((h - img.height()) / 2) as i64,
+        );
+        let mut stack = self.doc.stack().clone();
+        stack.insert(Layer::new(name, Arc::new(layer)));
+        self.doc.commit(stack, "Place image", false);
+        self.choose_tool(Tool::Move);
+    }
+    pub fn import_layer(&mut self, ctx: &Context) {
+        if !self.room() {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Place image as layer")
+            .add_filter(
+                "Images",
+                &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"],
+            )
+            .pick_file()
+        {
+            let name = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .chars()
+                .take(80)
+                .collect::<String>();
+            self.run(ctx, "Placing image", move || {
+                document::load(&path)
+                    .map(|img| Output::Imported(img, name))
+                    .map_err(|e| e.to_string())
+            });
+        }
+    }
+    pub fn writable(&mut self) -> bool {
+        let props = &self.doc.stack().selected().props;
+        if props.locked {
+            self.toast("Unlock the selected layer first.");
+            false
+        } else if !props.visible {
+            self.toast("Show the selected layer first.");
+            false
+        } else {
+            true
+        }
+    }
+    pub fn layer_action(&mut self, cmd: Command) {
+        if self.studio.edit_type {
+            self.choose_tool(Tool::Move);
+        }
+        self.studio.transform = [100, 0];
+        use Command::*;
+        let mut stack = self.doc.stack().clone();
+        let n = stack.layers.len();
+        let i = stack.active;
+        let mut editing_mask = false;
+        let label = match cmd {
+            Blank | Duplicate => {
+                if !self.room() {
+                    return;
+                }
+                let layer = if matches!(cmd, Duplicate) {
+                    let mut layer = stack.selected().clone();
+                    layer.props.name = format!(
+                        "{} copy",
+                        layer.props.name.chars().take(75).collect::<String>()
+                    );
+                    layer.props.locked = false;
+                    layer
+                } else {
+                    Layer::blank(format!("Layer {}", n + 1), stack.dims())
+                };
+                stack.insert(layer);
+                if matches!(cmd, Duplicate) {
+                    "Duplicate layer"
+                } else {
+                    "New layer"
+                }
+            }
+            Select(idx) => {
+                self.doc.select(idx);
+                self.studio.mask = false;
+                return;
+            }
+            Toggle(idx) => {
+                stack.layers[idx].props.visible ^= true;
+                "Visibility"
+            }
+            Lock(idx) => {
+                stack.layers[idx].props.locked ^= true;
+                "Layer lock"
+            }
+            Rename => {
+                if self.studio.name.trim().is_empty() {
+                    return;
+                }
+                stack.selected_mut().props.name = self.studio.name.trim().to_string();
+                "Rename layer"
+            }
+            Up | Down => {
+                let dest = if matches!(cmd, Up) {
+                    (i + 1).min(n - 1)
+                } else {
+                    i.saturating_sub(1)
+                };
+                if i == dest {
+                    return;
+                }
+                stack.layers.swap(i, dest);
+                stack.active = dest;
+                "Reorder layer"
+            }
+            Delete => {
+                if n < 2 || stack.selected().props.locked {
+                    self.toast("Keep one layer and unlock layers before deleting.");
+                    return;
+                }
+                stack.layers.remove(i);
+                stack.active = i.min(n - 2);
+                "Delete layer"
+            }
+            Merge => {
+                if i == 0
+                    || stack.layers[i - 1..=i]
+                        .iter()
+                        .any(|l| l.props.locked || !l.props.visible)
+                {
+                    self.toast("Merge needs two visible, unlocked layers.");
+                    return;
+                }
+                stack.merge_down();
+                "Merge down"
+            }
+            Mask => {
+                if !self.writable() {
+                    return;
+                }
+                let layer = stack.selected_mut();
+                if layer.mask.is_some() {
+                    layer.mask = None;
+                    "Remove mask"
+                } else {
+                    layer.add_mask(self.studio.selection.as_ref().map(|s| &s.0));
+                    self.studio.selection = None;
+                    self.choose_tool(Tool::Draw);
+                    editing_mask = true;
+                    "Add mask"
+                }
+            }
+        };
+        self.studio.mask = editing_mask;
+        self.doc.commit(stack, label, false);
+    }
+    pub fn layer_panel(&mut self, ui: &mut Ui, r: Rect) {
+        use Command::*;
+        let p = ui.painter();
+        p.rect_filled(r, 0, PANEL);
+        line(p, r.left_top(), r.right_top());
+        line(p, r.left_top(), r.left_bottom());
+        let x = r.left() + 15.;
+        let y = r.top();
+        label(p, pos2(x + 3., y + 23.), "Layers", bold(17.), TEXT);
+        let n = self.doc.stack().layers.len();
+        label(
+            p,
+            pos2(x + 64., y + 23.),
+            &n.to_string(),
+            regular(13.),
+            MUTED,
+        );
+        let mut cmd = None;
+        let mut mask_target = None;
+        if action(
+            ui,
+            rect(r.right() - 88., y + 7., 33., 32.),
+            ic::FILE_IMAGE,
+            "",
+            Kind::Ghost,
+        )
+        .on_hover_text("Place image as layer")
+        .clicked()
+        {
+            self.import_layer(ui.ctx());
+        }
+        if action(
+            ui,
+            rect(r.right() - 48., y + 7., 33., 32.),
+            ic::PLUS,
+            "",
+            Kind::Selected,
+        )
+        .on_hover_text("New transparent layer")
+        .clicked()
+        {
+            cmd = Some(Blank);
+        }
+        let mut settings = ui.new_child(UiBuilder::new().id_salt("layer_options").max_rect(rect(
+            x,
+            y + 48.,
+            r.width() - 30.,
+            38.,
+        )));
+        let mut props = self.doc.stack().selected().props.clone();
+        let old = props.clone();
+        let mut sliding = false;
+        settings.horizontal(|ui| {
+            ComboBox::from_id_salt("blend")
+                .width(108.)
+                .selected_text(MODES[props.mode])
+                .show_ui(ui, |ui| {
+                    for (i, name) in MODES.iter().enumerate() {
+                        ui.selectable_value(&mut props.mode, i, *name);
+                    }
+                });
+            ui.vertical(|ui| {
+                ui.set_width((r.width() - 156.).max(94.));
+                sliding = slider(ui, "Opacity", &mut props.opacity, 0, 100, 100)
+                    .is_pointer_button_down_on();
+            });
+        });
+        if props.mode != old.mode || props.opacity != old.opacity {
+            let mut stack = self.doc.stack().clone();
+            stack.selected_mut().props = props;
+            self.doc.commit(stack, "Blending", self.studio.sliding);
+        }
+        self.studio.sliding = sliding;
+        let stack = self.doc.stack();
+        if self.studio.cached != self.doc.current().id {
+            let old = std::mem::take(&mut self.studio.thumbs);
+            self.studio.thumbs = stack
+                .layers
+                .iter()
+                .map(|layer| {
+                    let ptr = Arc::downgrade(&layer.data);
+                    let tex = old
+                        .iter()
+                        .find(|(p, _)| p.ptr_eq(&ptr))
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or_else(|| texture(ui.ctx(), &scaled(&layer.data, 68), "layer"));
+                    (ptr, tex)
+                })
+                .collect();
+            self.studio.cached = self.doc.current().id;
+        }
+        let list = Rect::from_min_max(pos2(x - 4., y + 98.), r.right_bottom() - vec2(11., 49.));
+        let mut sub = ui.new_child(UiBuilder::new().id_salt("stack").max_rect(list));
+        sub.spacing_mut().item_spacing.y = 3.;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(&mut sub, |ui| {
+                for (idx, l) in stack.layers.iter().enumerate().rev() {
+                    let (id, row) = ui.allocate_space(vec2(ui.available_width(), 43.));
+                    let active = idx == stack.active;
+                    let eye = ui
+                        .interact(
+                            rect(row.left(), row.top(), 35., 43.),
+                            id.with("eye"),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if eye.clicked() {
+                        cmd = Some(Toggle(idx));
+                    }
+                    let lock = ui
+                        .interact(
+                            rect(row.right() - 33., row.top(), 33., 43.),
+                            id.with("lock"),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if lock.clicked() {
+                        cmd = Some(Lock(idx));
+                    }
+                    let has_mask = l.mask.is_some();
+                    let zone = rect(
+                        row.left() + 35.,
+                        row.top(),
+                        row.width() - 68. - if has_mask { 30. } else { 0. },
+                        43.,
+                    );
+                    let entry = ui
+                        .interact(zone, id.with("layer"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Select layer   ·   Double-click to rename");
+                    if entry.double_clicked() {
+                        cmd = Some(Select(idx));
+                        self.studio.name = l.props.name.clone();
+                        self.dialog = Some(Dialog::Rename);
+                    } else if entry.clicked() {
+                        cmd = Some(Select(idx));
+                    }
+                    let p = ui.painter();
+                    if active || entry.hovered() {
+                        p.rect_filled(row, 6, if active { ACTIVE } else { BUTTON });
+                    }
+                    icon(
+                        p,
+                        eye.rect.center(),
+                        if l.props.visible {
+                            ic::EYE
+                        } else {
+                            ic::EYE_SLASH
+                        },
+                        17.,
+                        if eye.hovered() { GREEN } else { SOFT },
+                    );
+                    icon(
+                        p,
+                        lock.rect.center(),
+                        if l.props.locked {
+                            ic::LOCK_SIMPLE
+                        } else {
+                            ic::LOCK_SIMPLE_OPEN
+                        },
+                        16.,
+                        if l.props.locked || lock.hovered() {
+                            GREEN
+                        } else {
+                            MUTED
+                        },
+                    );
+                    let tex = &self.studio.thumbs[idx].1;
+                    let thumb =
+                        Rect::from_center_size(zone.left_center() + vec2(21., 0.), vec2(41., 29.));
+                    p.rect_filled(thumb, 3, rgb(50, 56, 65));
+                    let size = tex.size_vec2() * (thumb.size() / tex.size_vec2()).min_elem();
+                    p.image(
+                        tex.id(),
+                        Rect::from_center_size(thumb.center(), size),
+                        UV,
+                        Color32::WHITE,
+                    );
+                    label(
+                        &p.with_clip_rect(zone),
+                        zone.left_center() + vec2(52., 0.),
+                        &l.props.name,
+                        bold(13.),
+                        if active { GREEN } else { SOFT },
+                    );
+                    if has_mask {
+                        let mask = ui
+                            .interact(
+                                rect(row.right() - 63., row.top(), 30., 43.),
+                                id.with("mask"),
+                                Sense::click(),
+                            )
+                            .on_hover_text("Edit mask   ·   Brush hides, eraser restores");
+                        icon(
+                            p,
+                            mask.rect.center(),
+                            ic::CIRCLE_HALF,
+                            19.,
+                            if active && self.studio.mask {
+                                GREEN
+                            } else {
+                                MUTED
+                            },
+                        );
+                        if mask.clicked() {
+                            mask_target = Some(idx);
+                        }
+                    }
+                }
+            });
+        if let Some(idx) = mask_target {
+            self.doc.select(idx);
+            self.choose_tool(Tool::Draw);
+            self.studio.mask = true;
+        }
+        let rm = self.doc.stack().selected().mask.is_some();
+        let ops = [
+            (ic::ARROW_UP, "Move up", Up),
+            (ic::ARROW_DOWN, "Move down", Down),
+            (ic::COPY, "Duplicate   ·   Ctrl+J", Duplicate),
+            (
+                ic::CIRCLE_HALF,
+                if rm {
+                    "Remove layer mask"
+                } else {
+                    "Add mask from selection"
+                },
+                Mask,
+            ),
+            (ic::STACK_SIMPLE, "Merge down", Merge),
+            (ic::TRASH, "Delete layer", Delete),
+        ];
+        for (i, (glyph, title, act)) in ops.into_iter().enumerate() {
+            let cx = x + (r.width() - 30.) * (i as f32 + 0.5) / 6.;
+            if action(
+                ui,
+                rect(cx - 17., r.bottom() - 41., 34., 33.),
+                glyph,
+                "",
+                Kind::Ghost,
+            )
+            .on_hover_text(title)
+            .clicked()
+            {
+                cmd = Some(act);
+            }
+        }
+        if let Some(c) = cmd {
+            self.layer_action(c);
+        }
+    }
+}
+
+impl Editor {
+    pub fn set_selection(&mut self, ctx: &Context, mask: GrayImage) {
+        let tex = texture(ctx, &paint::overlay(&mask), "selection");
+        self.studio.selection = Some((mask, tex));
+    }
+    pub fn invert_selection(&mut self, ctx: &Context) {
+        if let Some((mut mask, _)) = self.studio.selection.take() {
+            imageops::invert(&mut mask);
+            self.set_selection(ctx, mask);
+        }
+    }
+    pub fn clear_selection(&mut self) {
+        if !self.writable() {
+            return;
+        }
+        let Some((mask, _)) = &self.studio.selection else {
+            self.toast("Select an area first.");
+            return;
+        };
+        let mut stack = self.doc.stack().clone();
+        let layer = stack.selected_mut();
+        layer.align();
+        layer.props.lettering = None;
+        for (px, m) in Arc::make_mut(&mut layer.data)
+            .pixels_mut()
+            .zip(mask.pixels())
+        {
+            px[3] = (px[3] as u16 * (255 - m[0] as u16) / 255) as u8;
+        }
+        self.doc.commit(stack, "Clear selection", false);
+    }
+    pub fn copy_selection(&mut self, cut: bool) {
+        let mut l = self.doc.stack().selected().clone();
+        l.align();
+        if let Some((mask, _)) = &self.studio.selection {
+            for (px, m) in Arc::make_mut(&mut l.data).pixels_mut().zip(mask.pixels()) {
+                px[3] = (px[3] as u16 * m[0] as u16 / 255) as u8;
+            }
+        } else if cut {
+            self.toast("Select the area to cut.");
+            return;
+        }
+        self.studio.clipboard = Some(l.data);
+        if cut {
+            self.clear_selection();
+        } else {
+            self.toast("Copied to Tintwake clipboard");
+        }
+    }
+    pub fn paste_selection(&mut self) {
+        if let Some(data) = &self.studio.clipboard {
+            self.place((**data).clone(), "Pasted selection");
+            self.studio.selection = None;
+        } else {
+            self.toast("Use Ctrl+C to copy an area in Tintwake.");
+        }
+    }
+    pub fn finish_mark(&mut self, ctx: &Context) {
+        let path = std::mem::take(&mut self.stroke);
+        let pressure = std::mem::take(&mut self.studio.pressure);
+        let Some(&start) = path.first() else {
+            return;
+        };
+        let end = *path.last().unwrap();
+        let dims = self.doc.stack().dims();
+        let (w, h) = dims;
+        let source = &*self.doc.current().pixels;
+        let x = (start[0] as u32).min(w - 1);
+        let y = (start[1] as u32).min(h - 1);
+        let mut active = self.doc.stack().selected().clone();
+        let coverage = match self.tool {
+            Tool::Select | Tool::Shape => paint::shape(dims, start, end, self.studio.ellipse),
+            Tool::Lasso => paint::polygon(dims, &path),
+            Tool::Fill => {
+                active.align();
+                paint::flood(&active.data, x, y, self.studio.tolerance)
+            }
+            Tool::Wand => paint::flood(source, x, y, self.studio.tolerance),
+            Tool::Gradient => GrayImage::from_pixel(w, h, Luma([255])),
+            Tool::Draw | Tool::Erase | Tool::Clone | Tool::Heal => paint::ribbon(
+                dims,
+                &path,
+                &pressure,
+                self.brush_size,
+                self.studio.hardness,
+            ),
+            _ => return,
+        };
+        if matches!(self.tool, Tool::Select | Tool::Lasso | Tool::Wand) {
+            if !coverage.iter().any(|&v| v > 0) {
+                self.studio.selection = None;
+                return;
+            }
+            let mask = if self.studio.feather > 0 {
+                imageops::blur(&coverage, self.studio.feather as f32)
+            } else {
+                coverage
+            };
+            self.set_selection(ctx, mask);
+            return;
+        }
+        if !self.writable() {
+            return;
+        }
+        let mut stack = self.doc.stack().clone();
+        let op = paint::Paint {
+            tool: self.tool,
+            ink: self.color,
+            end_color: self.studio.secondary,
+            opacity: self.studio.opacity,
+            diameter: self.brush_size,
+            start,
+            end,
+            source: &self.doc.current().pixels,
+            sample: self.studio.sample,
+            selection: self.studio.selection.as_ref().map(|s| &s.0),
+            mask_mode: self.studio.mask,
+        };
+        if !self.studio.mask {
+            stack.selected_mut().props.lettering = None;
+        }
+        op.apply(stack.selected_mut(), &coverage);
+        let name = match self.tool {
+            _ if self.studio.mask => "Paint mask",
+            Tool::Erase => "Erase",
+            Tool::Clone => "Clone stamp",
+            Tool::Heal => "Healing brush",
+            Tool::Fill => "Flood fill",
+            Tool::Shape => "Shape",
+            Tool::Gradient => "Gradient",
+            _ => "Brush",
+        };
+        self.doc.commit(stack, name, false);
+        ctx.request_repaint();
+    }
+}

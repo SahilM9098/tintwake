@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="sky" x1="0" x2="0.8" y1="0" y2="1">
+      <stop stop-color="#233941"/><stop offset="1" stop-color="#10151d"/>
+    </linearGradient>
+    <linearGradient id="crest" x1="0" x2="1" y1="0" y2="0.2">
+      <stop stop-color="#49dbc4"/><stop offset="1" stop-color="#baffa5"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" x2="1" y1="0" y2="0.3">
+      <stop stop-color="#54a5ff"/><stop offset="1" stop-color="#61f5d3"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" rx="59" width="246" height="246" fill="url(#sky)" stroke="#ffffff" stroke-opacity=".16" stroke-width="3"/>
+  <circle cx="179" cy="74" r="23" fill="#ffca7b"/>
+  <path fill="url(#crest)" d="M29 160 98 65q13-18 26 0l40 55c-43-9-76 44-135 40Z"/>
+  <path fill="url(#wave)" d="M31 177c85 10 117-88 195-20-68-24-111 78-195 20Z"/>
+  <path fill="url(#wave)" d="M109 206c40-10 82-55 119-29-32-4-68 46-119 29Z"/>
+</svg>

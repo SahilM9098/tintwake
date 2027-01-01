@@ -1,0 +1,874 @@
+mod canvas;
+mod layers;
+mod paint;
+mod project;
+mod studio;
+use image::{GrayImage, Luma, Rgba};
+use layers::{Layer, Stack, Transform};
+use studio::Studio;
+mod document;
+mod engine;
+mod inspector;
+mod widgets;
+
+use document::{Document, Format};
+use eframe::egui::*;
+use egui_phosphor::regular as ic;
+use engine::{Grade, Histogram};
+use image::{RgbaImage, imageops};
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use widgets::*;
+
+const LOGO: &[u8] = include_bytes!("../assets/tintwake.png");
+const SAMPLE: &[u8] = include_bytes!("../assets/Alpenglow.png");
+
+fn main() -> eframe::Result<()> {
+    let icon = eframe::icon_data::from_png_bytes(LOGO).expect("bundled icon");
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_app_id("tintwake")
+            .with_icon(icon)
+            .with_inner_size([1280., 820.])
+            .with_min_inner_size([850., 570.])
+            .with_maximized(true),
+        ..Default::default()
+    };
+    let input = std::env::args_os().nth(1).map(PathBuf::from);
+    eframe::run_native(
+        "Tintwake",
+        options,
+        Box::new(move |cc| {
+            setup(&cc.egui_ctx);
+            Ok(Box::new(Editor::new(&cc.egui_ctx, input)))
+        }),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Move,
+    Select,
+    Lasso,
+    Wand,
+    Crop,
+    Resize,
+    Draw,
+    Erase,
+    Clone,
+    Heal,
+    Fill,
+    Gradient,
+    Shape,
+    Text,
+    Pick,
+    Hand,
+    Adjust,
+    History,
+}
+const TOOLS: [(Tool, &str, &str); 18] = [
+    (Tool::Move, ic::ARROWS_OUT_CARDINAL, "Move & transform · V"),
+    (Tool::Select, ic::SELECTION, "Marquee · M"),
+    (Tool::Lasso, ic::LASSO, "Lasso · L"),
+    (Tool::Wand, ic::MAGIC_WAND, "Magic wand · W"),
+    (Tool::Crop, ic::CROP, "Crop · C"),
+    (Tool::Resize, ic::RESIZE, "Resize · R"),
+    (Tool::Draw, ic::PAINT_BRUSH, "Brush · B"),
+    (Tool::Erase, ic::ERASER, "Eraser · E"),
+    (Tool::Clone, ic::STAMP, "Clone stamp · S"),
+    (Tool::Heal, ic::BANDAIDS, "Healing brush · J"),
+    (Tool::Fill, ic::PAINT_BUCKET, "Flood fill · F"),
+    (Tool::Gradient, ic::GRADIENT, "Gradient · G"),
+    (Tool::Shape, ic::SHAPES, "Shapes · U"),
+    (Tool::Text, ic::TEXT_T, "Text · T"),
+    (Tool::Pick, ic::EYEDROPPER, "Eyedropper · I"),
+    (Tool::Hand, ic::HAND_PALM, "Pan · P"),
+    (Tool::Adjust, ic::SLIDERS_HORIZONTAL, "Tone & color · A"),
+    (Tool::History, ic::CLOCK_COUNTER_CLOCKWISE, "History · H"),
+];
+enum Intent {
+    New,
+    Open(PathBuf),
+    Close,
+}
+enum Dialog {
+    New,
+    Rename,
+    Keys,
+    Export,
+    Discard(Intent),
+    Error(String),
+}
+enum Output {
+    Opened(Box<Document>),
+    Imported(RgbaImage, String),
+    Project(PathBuf),
+    Resized(Stack),
+    Saved(PathBuf),
+}
+type TaskResult = Result<Output, String>;
+
+fn texture(ctx: &Context, img: &RgbaImage, name: &str) -> TextureHandle {
+    let limit = ctx.input(|i| i.max_texture_side) as u32;
+    let reduced;
+    let img = if img.width().max(img.height()) > limit {
+        reduced = scaled(img, limit);
+        &reduced
+    } else {
+        img
+    };
+    let color = ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
+    );
+    ctx.load_texture(name, color, TextureOptions::LINEAR)
+}
+
+struct Preview {
+    source: Arc<RgbaImage>,
+    reduced: Option<RgbaImage>,
+    texture: TextureHandle,
+    grade: Grade,
+    bins: Histogram,
+
+    detail: Option<canvas::Detail>,
+}
+
+impl Preview {
+    fn new(ctx: &Context, source: Arc<RgbaImage>) -> Self {
+        let reduced = if source.width().max(source.height()) > 2200 {
+            Some(scaled(&source, 2200))
+        } else {
+            None
+        };
+        let base = reduced.as_ref().unwrap_or(&source);
+        let bins = engine::histogram(base);
+        let texture = texture(ctx, base, "photo");
+        Self {
+            source,
+            reduced,
+            texture,
+            grade: Grade::default(),
+            bins,
+
+            detail: None,
+        }
+    }
+    fn refresh(&mut self, ctx: &Context, source: &Arc<RgbaImage>, grade: Grade) {
+        if !Arc::ptr_eq(&self.source, source) {
+            *self = Self::new(ctx, source.clone());
+        }
+        if self.grade != grade {
+            let next = grade.render(self.reduced.as_ref().unwrap_or(&self.source));
+            self.texture = texture(ctx, &next, "photo");
+            self.bins = engine::histogram(&next);
+            self.grade = grade;
+        }
+    }
+}
+
+struct Editor {
+    studio: Studio,
+    doc: Document,
+    logo: TextureHandle,
+    preview: Preview,
+    original_texture: Option<TextureHandle>,
+    tool: Tool,
+    view: canvas::View,
+    crop: canvas::Crop,
+    stroke: Vec<[f32; 2]>,
+    brush_size: i16,
+    color: [u8; 3],
+    text: String,
+    text_size: i16,
+    text_pos: [f32; 2],
+    overlay: Option<canvas::Caption>,
+    size: [u32; 2],
+    linked: bool,
+    compare: bool,
+    dragging_slider: bool,
+    dialog: Option<Dialog>,
+    allow_close: bool,
+    job: Option<(&'static str, mpsc::Receiver<TaskResult>)>,
+    format: Format,
+    quality: i16,
+    notice: Option<(String, Instant)>,
+}
+
+impl Editor {
+    fn new(ctx: &Context, input: Option<PathBuf>) -> Self {
+        let mut dialog = None;
+        let doc = input
+            .and_then(|path| match project::open(&path) {
+                Ok(doc) => Some(doc),
+                Err(e) => {
+                    dialog = Some(Dialog::Error(format!("Could not open the file. {e}")));
+                    None
+                }
+            })
+            .unwrap_or_else(studio::demo);
+        let preview = Preview::new(ctx, doc.original.clone());
+        let logo = texture(
+            ctx,
+            &image::load_from_memory(LOGO).unwrap().into_rgba8(),
+            "icon",
+        );
+        Self {
+            doc,
+            studio: Studio::default(),
+            logo,
+            preview,
+            original_texture: None,
+            tool: Tool::Move,
+            view: Default::default(),
+            crop: Default::default(),
+            stroke: vec![],
+            brush_size: 24,
+            color: [255; 3],
+            text: String::new(),
+            text_size: 80,
+            text_pos: [0.5, 0.5],
+            overlay: None,
+            size: [1, 1],
+            linked: true,
+            compare: false,
+            dragging_slider: false,
+            dialog,
+            allow_close: false,
+            job: None,
+            format: Format::Png,
+            quality: 92,
+            notice: None,
+        }
+    }
+
+    fn choose_tool(&mut self, tool: Tool) {
+        if self.studio.edit_type {
+            self.text.clear();
+        }
+        self.studio.edit_type = false;
+        self.tool = tool;
+        self.stroke.clear();
+        self.studio.pressure.clear();
+        self.studio.start_offset = None;
+        self.studio.transform = [100, 0];
+        if !matches!(tool, Tool::Draw | Tool::Erase) {
+            self.studio.mask = false;
+        }
+        self.crop = Default::default();
+        self.text_pos = [0.5, 0.5];
+        self.overlay = None;
+        let (w, h) = self.doc.current().pixels.dimensions();
+        self.size = [w, h];
+        if tool == Tool::Crop {
+            self.view = Default::default();
+        }
+    }
+
+    fn jump(&mut self, index: usize) {
+        if index >= self.doc.history.len() || self.doc.cursor == index {
+            return;
+        }
+        let dims = self.doc.current().pixels.dimensions();
+        self.doc.cursor = index;
+        if self.doc.current().pixels.dimensions() != dims {
+            self.view = Default::default();
+            self.studio.selection = None;
+            self.studio.sample = None;
+        }
+        self.studio.mask = false;
+        self.choose_tool(self.tool);
+    }
+
+    fn run(
+        &mut self,
+        ctx: &Context,
+        title: &'static str,
+        task: impl FnOnce() -> TaskResult + Send + 'static,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some((title, receiver));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(task());
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some((_, receiver)) = &self.job else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("The operation stopped unexpectedly.".into())
+            }
+        };
+        self.job = None;
+        match result {
+            Ok(Output::Opened(doc)) => self.replace_document(*doc),
+            Ok(Output::Project(path)) => {
+                self.doc.project = Some(path);
+                self.doc.mark_saved();
+                self.toast("Project saved");
+            }
+            Ok(Output::Imported(img, name)) => self.place(img, &name),
+            Ok(Output::Resized(stack)) => {
+                self.doc.commit(stack, "Resize", false);
+                self.geometry_changed();
+                self.choose_tool(Tool::Move);
+            }
+            Ok(Output::Saved(file)) => {
+                self.notice = Some((
+                    format!(
+                        "Exported {}",
+                        file.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    Instant::now(),
+                ));
+            }
+            Err(message) => self.dialog = Some(Dialog::Error(message)),
+        }
+    }
+
+    fn request(&mut self, ctx: &Context, intent: Intent) {
+        if self.doc.dirty() {
+            self.dialog = Some(Dialog::Discard(intent));
+        } else {
+            self.proceed(ctx, intent);
+        }
+    }
+    fn proceed(&mut self, ctx: &Context, intent: Intent) {
+        match intent {
+            Intent::Close => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Intent::New => {
+                let [w, h] = self.studio.new_size;
+                let bg = if self.studio.transparent {
+                    Rgba([0; 4])
+                } else {
+                    Rgba([255; 4])
+                };
+                self.replace_document(Document::new(RgbaImage::from_pixel(w, h, bg), None));
+            }
+            Intent::Open(path) => self.run(ctx, "Opening file", move || {
+                project::open(&path)
+                    .map(|doc| Output::Opened(Box::new(doc)))
+                    .map_err(|e| format!("Could not open file. {e}"))
+            }),
+        }
+    }
+    fn open(&mut self, ctx: &Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open image or project")
+            .add_filter(
+                "Images",
+                &[
+                    "twake", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff",
+                ],
+            )
+            .pick_file()
+        {
+            self.request(ctx, Intent::Open(path));
+        }
+    }
+
+    fn export(&mut self, ctx: &Context) {
+        let format = self.format;
+        let name = self.doc.name();
+        let stem = std::path::Path::new(&name)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export image")
+            .add_filter(format.ext().to_uppercase(), &[format.ext()])
+            .set_file_name(format!("{stem}-edited.{}", format.ext()));
+        if let Some(dir) = self.doc.path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut path) = dialog.save_file() else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension(format.ext());
+            if path.exists() {
+                self.dialog=Some(Dialog::Error("A file with that extension already exists. Include the extension in your filename to confirm replacement.".into()));
+                return;
+            }
+        }
+        if !format.accepts(&path) {
+            self.dialog = Some(Dialog::Error(format!(
+                "Please choose a filename ending in .{} for this format.",
+                format.ext()
+            )));
+            return;
+        }
+        let edit = self.doc.current().clone();
+        let quality = self.quality as u8;
+        self.run(ctx, "Exporting image", move || {
+            let out = edit.grade.render(&edit.pixels);
+            document::save(out, &path, format, quality)
+                .map(|()| Output::Saved(path))
+                .map_err(|e| format!("Export failed. {e}"))
+        });
+    }
+
+    fn shortcuts(&mut self, ctx: &Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let key = |k| ctx.input(|i| i.key_pressed(k));
+        if ctx.input(|i| i.modifiers.command) {
+            if key(Key::N) {
+                self.dialog = Some(Dialog::New);
+            } else if key(Key::S) {
+                self.save_project(ctx, ctx.input(|i| i.modifiers.shift));
+            } else if key(Key::D) {
+                self.studio.selection = None;
+            } else if key(Key::J) {
+                self.layer_action(studio::Command::Duplicate);
+            } else if key(Key::C) || key(Key::X) {
+                self.copy_selection(key(Key::X));
+            } else if key(Key::V) {
+                self.paste_selection();
+            } else if key(Key::I) {
+                self.invert_selection(ctx);
+            } else if key(Key::O) {
+                self.open(ctx);
+            } else if key(Key::E) {
+                self.dialog = Some(Dialog::Export);
+            } else if key(Key::Y) || key(Key::Z) && ctx.input(|i| i.modifiers.shift) {
+                self.jump(self.doc.cursor + 1);
+            } else if key(Key::Z) {
+                self.jump(self.doc.cursor.saturating_sub(1));
+            }
+        } else if key(Key::Delete) {
+            self.clear_selection();
+        } else if key(Key::OpenBracket) {
+            self.brush_size = (self.brush_size - 5).max(1);
+        } else if key(Key::CloseBracket) {
+            self.brush_size = (self.brush_size + 5).min(512);
+        } else if key(Key::F1) {
+            self.dialog = Some(Dialog::Keys);
+        } else if key(Key::Escape) {
+            self.choose_tool(Tool::Move);
+        } else if key(Key::Num0) {
+            self.view = Default::default();
+        } else if key(Key::Num1) {
+            self.view.zoom = Some(1. / ctx.pixels_per_point());
+            self.view.pan = Vec2::ZERO;
+        } else if key(Key::Enter) && self.tool == Tool::Crop {
+            self.apply_crop();
+        } else {
+            for (k, tool) in [
+                (Key::V, Tool::Move),
+                (Key::M, Tool::Select),
+                (Key::L, Tool::Lasso),
+                (Key::W, Tool::Wand),
+                (Key::S, Tool::Clone),
+                (Key::J, Tool::Heal),
+                (Key::G, Tool::Gradient),
+                (Key::F, Tool::Fill),
+                (Key::U, Tool::Shape),
+                (Key::I, Tool::Pick),
+                (Key::P, Tool::Hand),
+                (Key::A, Tool::Adjust),
+                (Key::C, Tool::Crop),
+                (Key::R, Tool::Resize),
+                (Key::B, Tool::Draw),
+                (Key::E, Tool::Erase),
+                (Key::T, Tool::Text),
+                (Key::H, Tool::History),
+            ] {
+                if key(k) {
+                    self.choose_tool(tool);
+                }
+            }
+        }
+    }
+
+    fn top(&mut self, ui: &mut Ui, r: Rect) {
+        let p = ui.painter();
+        p.rect_filled(r, 0, PANEL);
+        line(p, r.left_bottom(), r.right_bottom());
+        let y = r.center().y;
+        p.image(
+            self.logo.id(),
+            rect(r.left() + 17., y - 18., 36., 36.),
+            UV,
+            Color32::WHITE,
+        );
+        label(p, pos2(r.left() + 62., y), "Tintwake", bold(21.), TEXT);
+        let x = r.left() + 169.;
+        line(p, pos2(x, y - 13.), pos2(x, y + 13.));
+        if action(
+            ui,
+            rect(x + 16., y - 17., 88., 34.),
+            ic::FOLDER_OPEN,
+            "Open",
+            Kind::Solid,
+        )
+        .on_hover_text("Open an image  ·  Ctrl+O")
+        .clicked()
+        {
+            self.open(ui.ctx());
+        }
+        if action(
+            ui,
+            rect(x + 110., y - 17., 34., 34.),
+            ic::FILE_PLUS,
+            "",
+            Kind::Ghost,
+        )
+        .on_hover_text("New canvas  ·  Ctrl+N")
+        .clicked()
+        {
+            self.dialog = Some(Dialog::New);
+        }
+        if action(
+            ui,
+            rect(x + 150., y - 17., 34., 34.),
+            ic::FLOPPY_DISK,
+            "",
+            Kind::Ghost,
+        )
+        .on_hover_text("Save project  ·  Ctrl+S")
+        .clicked()
+        {
+            self.save_project(ui.ctx(), false);
+        }
+        for (i, (glyph, name, idx)) in [
+            (
+                ic::ARROW_ARC_LEFT,
+                "Undo  ·  Ctrl+Z",
+                self.doc.cursor.saturating_sub(1),
+            ),
+            (
+                ic::ARROW_ARC_RIGHT,
+                "Redo  ·  Ctrl+Shift+Z",
+                self.doc.cursor + 1,
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let enabled = *idx != self.doc.cursor && *idx < self.doc.history.len();
+            let kind = if enabled { Kind::Ghost } else { Kind::Disabled };
+            if action(
+                ui,
+                rect(x + 198. + i as f32 * 38., y - 17., 34., 34.),
+                glyph,
+                "",
+                kind,
+            )
+            .on_hover_text(*name)
+            .clicked()
+            {
+                self.jump(*idx);
+            }
+        }
+        let mut name = self.doc.name();
+        let limit = ((r.width() - 740.) / 8.).clamp(9., 48.) as usize;
+        if name.chars().count() > limit {
+            name = name.chars().take(limit - 1).collect::<String>() + "…";
+        }
+        if self.doc.dirty() {
+            name.push_str("  •");
+        }
+        center(p, pos2(r.center().x + 66., y), &name, bold(15.), SOFT);
+        let btn = action(
+            ui,
+            rect(r.right() - 250., y - 17., 108., 34.),
+            ic::COLUMNS,
+            "Compare",
+            if self.compare {
+                Kind::Selected
+            } else {
+                Kind::Ghost
+            },
+        );
+        self.compare = btn
+            .on_hover_text("Hold to see the original  ·  Space")
+            .is_pointer_button_down_on()
+            || !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_down(Key::Space));
+        if action(
+            ui,
+            rect(r.right() - 127., y - 18., 109., 36.),
+            ic::EXPORT,
+            "Export",
+            Kind::Accent,
+        )
+        .on_hover_text("Export a copy  ·  Ctrl+E")
+        .clicked()
+        {
+            self.dialog = Some(Dialog::Export);
+        }
+    }
+
+    fn rail(&mut self, ui: &mut Ui, r: Rect) {
+        let p = ui.painter();
+        p.rect_filled(r, 0, RAIL);
+        line(p, r.right_top(), r.right_bottom());
+        let gap = ((r.height() - 131.) / 9.).clamp(37., 51.);
+        for (i, (tool, glyph, name)) in TOOLS.into_iter().enumerate() {
+            let area = rect(
+                r.left() + 7. + (i % 2) as f32 * 40.,
+                r.top() + 12. + (i / 2) as f32 * gap,
+                37.,
+                gap - 4.,
+            );
+            let btn = ui
+                .interact(area, ui.id().with(("tool", i)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(name);
+            if btn.clicked() {
+                self.choose_tool(tool);
+            }
+            let fg = if self.tool == tool {
+                p.rect_filled(area, 7, ACTIVE);
+                GREEN
+            } else if btn.hovered() {
+                p.rect_filled(area, 7, BUTTON);
+                TEXT
+            } else {
+                SOFT
+            };
+            icon(p, area.center(), glyph, 22., fg);
+        }
+        let y = r.top() + gap * 9. + 27.;
+        line(p, pos2(14., y - 7.), pos2(76., y - 7.));
+        for (i, col) in [self.studio.secondary, self.color].into_iter().enumerate() {
+            let off = if i == 0 { 14. } else { 0. };
+            let area = rect(21. + off, y + 6. + off, 31., 31.);
+            p.rect_filled(area.expand(2.), 5, RAIL);
+            p.rect_filled(area, 4, rgb(col[0], col[1], col[2]));
+            p.rect_stroke(area, 4, Stroke::new(1_f32, MUTED), StrokeKind::Inside);
+        }
+        if ui
+            .interact(rect(14., y, 65., 54.), ui.id().with("swap"), Sense::click())
+            .on_hover_text("Swap colors")
+            .clicked()
+        {
+            std::mem::swap(&mut self.color, &mut self.studio.secondary);
+        }
+        if action(
+            ui,
+            Rect::from_center_size(r.center_bottom() - vec2(0., 30.), vec2(42., 38.)),
+            ic::KEYBOARD,
+            "",
+            Kind::Ghost,
+        )
+        .on_hover_text("Keyboard shortcuts  ·  F1")
+        .clicked()
+        {
+            self.dialog = Some(Dialog::Keys);
+        }
+    }
+}
+
+impl Editor {
+    fn dialogs(&mut self, ctx: &Context) {
+        let frame = Frame::window(&ctx.style()).inner_margin(22);
+        if let Some((message, _)) = &self.job {
+            Modal::new(Id::new("busy")).frame(frame).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(*message);
+                });
+            });
+            return;
+        }
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut yes = false;
+        let modal=Modal::new(Id::new("dialog")).frame(frame).show(ctx,|ui|{
+            ui.set_width(340.);
+            match &dialog {
+                Dialog::New=>{
+                    ui.heading("New canvas");
+                    divider(ui);
+                    for (idx,title) in ["Width","Height"].iter().enumerate(){
+                        ui.horizontal(|ui|{ui.add_sized([80.,30.],Label::new(*title));ui.add(DragValue::new(&mut self.studio.new_size[idx]).range(1..=document::MAX_EDGE));ui.label("px");});
+                    }
+                    ui.horizontal(|ui|{
+                        for (label,size) in [("Square",[1080,1080]),("HD",[1920,1080]),("4K",[3840,2160]),("Portrait",[1080,1350])]{
+                            if ui.button(label).clicked(){self.studio.new_size=size;}
+                        }
+                    });
+                    ui.checkbox(&mut self.studio.transparent,"Transparent background");
+                    let [w,h]=self.studio.new_size;
+                    let valid=document::valid_size(w,h);
+                    if !valid{hint(ui,"Maximum canvas size is 48 megapixels.");}
+                    yes=wide(ui,ic::FILE_PLUS,"Create canvas",if valid{Kind::Accent}else{Kind::Disabled});
+                    close=wide(ui,"","Cancel",Kind::Ghost);
+                }
+                Dialog::Rename=>{
+                    ui.heading("Rename layer");
+                    let response=ui.add(TextEdit::singleline(&mut self.studio.name).char_limit(80).desired_width(f32::INFINITY));
+                    if ui.memory(|m|m.focused().is_none()){response.request_focus();}
+                    yes=wide(ui,ic::CHECK,"Rename",Kind::Accent)||ui.input(|i|i.key_pressed(Key::Enter));
+                    close=wide(ui,"","Cancel",Kind::Ghost);
+                }
+                Dialog::Keys=>{
+                    ui.heading("Keyboard shortcuts");
+                    divider(ui);
+                    Grid::new("keys").spacing([22.,10.]).show(ui,|ui|{
+                        for (name,keys) in [("Open image","Ctrl + O"),("Save project / Save as","Ctrl + S / Ctrl + Shift + S"),("New / Export","Ctrl + N / Ctrl + E"),("Copy / Cut / Paste","Ctrl + C / X / V"),("Deselect / Invert","Ctrl + D / Ctrl + I"),("Duplicate layer","Ctrl + J"),("Brush size","[  /  ]"),("Undo / Redo","Ctrl + Z / Ctrl + Shift + Z"),("Show original","Hold Space"),("Zoom / Pan","Scroll / Middle drag"),("Fit / Actual size","0 / 1"),("Adjust / Crop / Resize","A / C / R"),("Draw / Erase / Text","B / E / T"),("History","H"),("Apply crop","Enter"),("Move tool","Esc")] {
+                            ui.label(name);ui.colored_label(GREEN,keys);ui.end_row();
+                        }
+                    });
+                    ui.add_space(12.);
+                    close=wide(ui,"","Done",Kind::Solid);
+                }
+                Dialog::Error(msg)=>{
+                    ui.heading("Image editor");
+                    hint(ui,msg);ui.add_space(12.);
+                    close=wide(ui,"","Close",Kind::Solid);
+                }
+                Dialog::Discard(intent)=>{
+                    ui.heading("Discard unsaved changes?");
+                    hint(ui,match intent{
+                        Intent::Close=>"Closing Tintwake will discard your changes. Return to the editor to save the project first.",
+                        Intent::Open(_)|Intent::New=>"Opening another canvas will discard your changes. Return to the editor to save the project first.",
+                    });
+                    ui.add_space(10.);
+                    yes=wide(ui,"","Discard changes",Kind::Solid);
+                    close=wide(ui,"","Keep editing",Kind::Accent);
+                }
+                Dialog::Export=>{
+                    ui.heading("Export image");
+                    let (w,h)=self.doc.current().pixels.dimensions();
+                    hint(ui,&format!("{}   ×   {} pixels",w,h));
+                    divider(ui);
+                    ui.label("File format");
+                    ui.columns(3,|cols|{
+                        for (col,fmt) in cols.iter_mut().zip([Format::Png,Format::Jpeg,Format::Webp]){
+                            let k=if self.format==fmt{Kind::Selected}else{Kind::Solid};
+                            if wide(col,"",&fmt.ext().to_uppercase(),k){self.format=fmt;}
+                        }
+                    });
+                    ui.add_space(4.);
+                    if self.format==Format::Jpeg {
+                        slider(ui,"Quality",&mut self.quality,1,100,92);
+                        hint(ui,"Transparent areas will be filled with white.");
+                    } else {hint(ui,"Lossless image with transparency.");}
+                    if self.tool==Tool::Text && self.overlay.is_some() {
+                        hint(ui,"Your text is still a preview. Use Add text first to include it.");
+                    } else if self.studio.transform!=[100,0] {
+                        hint(ui,"Apply the transform first to include it.");
+                    } else if self.tool==Tool::Crop {
+                        hint(ui,"Apply the crop first to export only the selection.");
+                    }
+                    ui.add_space(10.);
+                    yes=wide(ui,ic::EXPORT,"Choose destination",Kind::Accent);
+                    close=wide(ui,"","Cancel",Kind::Ghost);
+                }
+            }
+        });
+        if yes {
+            match dialog {
+                Dialog::Discard(intent) => self.proceed(ctx, intent),
+                Dialog::New => self.request(ctx, Intent::New),
+                Dialog::Rename => self.layer_action(studio::Command::Rename),
+                Dialog::Export => self.export(ctx),
+                _ => {}
+            }
+        } else if !close && !modal.should_close() {
+            self.dialog = Some(dialog);
+        }
+    }
+}
+
+impl eframe::App for Editor {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && (self.doc.dirty() || self.job.is_some())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if self.job.is_none() {
+                self.dialog = Some(Dialog::Discard(Intent::Close));
+            }
+        }
+        let available = self.job.is_none() && self.dialog.is_none();
+        if available {
+            if let Some(path) =
+                ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+            {
+                self.request(ctx, Intent::Open(path));
+            } else {
+                self.shortcuts(ctx);
+            }
+        }
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(CANVAS))
+            .show(ctx, |ui| {
+                if !available {
+                    ui.disable();
+                }
+                let r = ui.max_rect();
+                let top = rect(r.left(), r.top(), r.width(), 62.);
+                let rail = rect(r.left(), top.bottom(), 92., r.height() - top.height());
+                let sidebar = if r.width() < 1060. { 274. } else { 312. };
+                let panel = rect(r.right() - sidebar, top.bottom(), sidebar, rail.height());
+                let work = Rect::from_min_max(rail.right_top(), panel.left_bottom());
+                self.top(ui, top);
+                self.rail(ui, rail);
+                let split = panel.bottom() - (panel.height() * 0.44).clamp(235., 420.);
+                self.layer_panel(ui, Rect::from_min_max(pos2(panel.left(), split), panel.max));
+                self.inspector(
+                    ui,
+                    Rect::from_min_max(panel.min, pos2(panel.right(), split)),
+                );
+                self.refresh_photo(ctx);
+                self.workspace(ui, work);
+                if let Some((msg, start)) = &self.notice {
+                    if start.elapsed() < Duration::from_secs(4) {
+                        let galley =
+                            ui.painter()
+                                .layout(msg.clone(), bold(14.), INK, work.width() - 60.);
+                        let at = work.center_top() + vec2(0., 34.);
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(at, galley.size() + vec2(32., 18.)),
+                            10,
+                            GREEN,
+                        );
+                        ui.painter().galley(at - galley.size() / 2., galley, INK);
+                        ctx.request_repaint_after(Duration::from_millis(200));
+                    } else {
+                        self.notice = None;
+                    }
+                }
+                if available && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                    ui.painter()
+                        .rect_filled(r, 0, Color32::from_black_alpha(190));
+                    center(
+                        ui.painter(),
+                        r.center(),
+                        "Drop to open image",
+                        bold(25.),
+                        GREEN,
+                    );
+                }
+            });
+        self.dialogs(ctx);
+    }
+}
+
+fn scaled(img: &RgbaImage, long_edge: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let ratio = (long_edge as f64 / w.max(h) as f64).min(1.);
+    let extent = |n: u32| ((n as f64 * ratio).round() as u32).max(1);
+    imageops::thumbnail(img, extent(w), extent(h))
+}
