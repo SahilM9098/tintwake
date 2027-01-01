@@ -215,7 +215,12 @@ impl Editor {
 
     pub fn workspace(&mut self, ui: &mut Ui, work: Rect) {
         let status = rect(work.left(), work.bottom() - 43., work.width(), 43.);
-        let viewport = Rect::from_min_max(work.min, status.right_top());
+        let pad = if self.arrange.options.rulers {
+            guides::WIDTH
+        } else {
+            0.
+        };
+        let viewport = Rect::from_min_max(work.min + Vec2::splat(pad), status.right_top());
         let (w, h) = self.doc.current().pixels.dimensions();
         let size = vec2(w as f32, h as f32);
         let fit = ((viewport.size() - vec2(48., 40.)) / size).min_elem();
@@ -246,6 +251,9 @@ impl Editor {
         }
         checkerboard(&p, img);
         self.paint_photo(&p, img);
+        if self.arrange.options.rulers {
+            self.rulers(ui, img, viewport, scale);
+        }
         self.studio.force = if self.studio.use_force {
             ui.input(|i| {
                 i.events
@@ -327,30 +335,8 @@ impl Editor {
                     }
                 }
                 Tool::Text => {}
-                Tool::Move => {
-                    if start && let Some(index) = self.hit_text(img, initial) {
-                        self.doc.select(index);
-                    }
-                    if start && img.contains(initial) && self.writable() {
-                        self.studio.start_offset = Some(self.doc.stack().selected().props.offset);
-                    }
-                    if dragging && let Some(offset) = self.studio.start_offset {
-                        let delta = (pt - initial) / scale;
-                        let mut stack = self.doc.stack().clone();
-                        let next = [
-                            (offset[0] + delta.x.round() as i32).clamp(-(w as i32), w as i32),
-                            (offset[1] + delta.y.round() as i32).clamp(-(h as i32), h as i32),
-                        ];
-                        if next != stack.selected().props.offset {
-                            stack.selected_mut().props.offset = next;
-                            self.doc.commit(stack, "Move layer", !start);
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                    if !dragging {
-                        self.studio.start_offset = None;
-                    }
-                }
+                Tool::Move if self.arrange.free.is_some() => {}
+                Tool::Move => self.move_canvas(ui, &target, img, initial, pt),
                 Tool::Hand | Tool::Adjust | Tool::Resize | Tool::History => {}
                 _ => {
                     let to_px =
@@ -409,7 +395,9 @@ impl Editor {
             self.crop.paint(&p, img);
         }
         let inside = p.with_clip_rect(img.intersect(viewport));
-        if matches!(self.tool, Tool::Move | Tool::Text) {
+        if self.arrange.free.is_some() {
+            self.free_canvas(ui, &target, img, viewport);
+        } else if matches!(self.tool, Tool::Move | Tool::Text) {
             self.canvas_text(ui, &target, img, viewport);
         }
         if !self.stroke.is_empty() {

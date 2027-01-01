@@ -2,11 +2,13 @@ use super::*;
 use crate::layers::MODES;
 
 struct Draft {
-    key: (u64, usize, [i16; 2], bool),
+    key: (u64, usize, [i16; 2], bool, [i32; 2]),
     pixels: Arc<RgbaImage>,
 }
 pub struct Studio {
     pub edit_type: bool,
+    pub effects_tab: Option<usize>,
+    pub effects_sliding: bool,
     draft: Option<Draft>,
     pub name: String,
     pub new_size: [u32; 2],
@@ -20,7 +22,6 @@ pub struct Studio {
     pub sample: Option<[f32; 2]>,
     pub pressure: Vec<f32>,
     pub use_force: bool,
-    pub start_offset: Option<[i32; 2]>,
     pub transform: [i16; 2],
     pub secondary: [u8; 3],
     pub opacity: i16,
@@ -39,6 +40,8 @@ impl Default for Studio {
         Self {
             name: String::new(),
             edit_type: false,
+            effects_tab: None,
+            effects_sliding: false,
             draft: None,
             new_size: [1920, 1080],
             transparent: true,
@@ -51,7 +54,6 @@ impl Default for Studio {
             sample: None,
             pressure: Vec::new(),
             use_force: true,
-            start_offset: None,
             transform: [100, 0],
             secondary: [23, 27, 39],
             opacity: 100,
@@ -133,17 +135,20 @@ impl Editor {
         let edit = self.doc.current();
         let transform = self.studio.transform;
         let hide = self.studio.edit_type;
-        if hide || transform != [100, 0] {
-            let key = (edit.id, edit.stack.active, transform, hide);
+        let delta = self
+            .arrange
+            .free
+            .map_or_else(|| self.arrange.delta(), |free| free.shift);
+        if hide || transform != [100, 0] || delta != [0; 2] {
+            let key = (edit.id, edit.stack.active, transform, hide, delta);
             if self.studio.draft.as_ref().is_none_or(|d| d.key != key) {
                 let mut stack = edit.stack.clone();
-                if hide {
+                if let Some(free) = self.arrange.free {
+                    free.apply(&mut stack, transform);
+                } else if hide {
                     stack.selected_mut().props.visible = false;
                 } else {
-                    stack.transform(
-                        Transform::Affine(transform[0] as f32 / 100., transform[1] as f32),
-                        false,
-                    );
+                    stack.translate(delta);
                 }
                 self.studio.draft = Some(Draft {
                     key,
@@ -179,7 +184,7 @@ impl Editor {
     }
     pub fn save_project(&mut self, ctx: &Context, as_copy: bool) {
         self.commit_text();
-        if self.studio.transform != [100, 0] {
+        if self.arrange.free.is_some() {
             self.toast("Apply the transform first, or press Esc to discard the preview.");
             return;
         }
@@ -286,6 +291,7 @@ impl Editor {
     }
     pub fn layer_action(&mut self, cmd: Command) {
         self.commit_text();
+        self.arrange.cancel();
         self.studio.transform = [100, 0];
         use Command::*;
         let mut stack = self.doc.stack().clone();
@@ -304,6 +310,7 @@ impl Editor {
                         layer.props.name.chars().take(75).collect::<String>()
                     );
                     layer.props.locked = false;
+                    layer.props.group = None;
                     layer
                 } else {
                     Layer::blank(format!("Layer {}", n + 1), stack.dims())
@@ -345,7 +352,7 @@ impl Editor {
                     return;
                 }
                 stack.layers.swap(i, dest);
-                stack.active = dest;
+                stack.select_one(dest);
                 "Reorder layer"
             }
             Delete => {
@@ -354,7 +361,7 @@ impl Editor {
                     return;
                 }
                 stack.layers.remove(i);
-                stack.active = i.min(n - 2);
+                stack.select_one(i.min(n - 2));
                 "Delete layer"
             }
             Merge => {
@@ -385,6 +392,7 @@ impl Editor {
                 }
             }
         };
+        stack.clean_groups();
         self.studio.mask = editing_mask;
         self.doc.commit(stack, label, false);
         if editing_mask {
@@ -410,6 +418,7 @@ impl Editor {
         );
         let mut cmd = None;
         let mut mask_target = None;
+        let mut layer_pick = None;
         if action(
             ui,
             rect(r.right() - 88., y + 7., 33., 32.),
@@ -490,7 +499,7 @@ impl Editor {
             .show(&mut sub, |ui| {
                 for (idx, l) in stack.layers.iter().enumerate().rev() {
                     let (id, row) = ui.allocate_space(vec2(ui.available_width(), 43.));
-                    let active = idx == stack.active;
+                    let active = stack.contains(idx);
                     let eye = ui
                         .interact(
                             rect(row.left(), row.top(), 35., 43.),
@@ -521,13 +530,17 @@ impl Editor {
                     let entry = ui
                         .interact(zone, id.with("layer"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Select layer   ·   Double-click to rename");
+                        .on_hover_text("Ctrl-click to toggle   ·   Shift-click for range   ·   Double-click to rename");
                     if entry.double_clicked() {
                         cmd = Some(Select(idx));
                         self.studio.name = l.props.name.clone();
                         self.dialog = Some(Dialog::Rename);
                     } else if entry.clicked() {
-                        cmd = Some(Select(idx));
+                        let m=arrange::pointer_modifiers(ui);
+                        let how=if m.command{arrange::PickLayer::Toggle}
+                        else if m.shift{arrange::PickLayer::Range}
+                        else{arrange::PickLayer::One};
+                        layer_pick=Some((idx,how));
                     }
                     let p = ui.painter();
                     if active || entry.hovered() {
@@ -559,6 +572,9 @@ impl Editor {
                             MUTED
                         },
                     );
+                    if stack.active == idx {
+                        p.rect_filled(rect(row.left()+1.,row.top()+8.,3.,27.),2,GREEN);
+                    }
                     let tex = &self.studio.thumbs[idx].1;
                     let thumb =
                         Rect::from_center_size(zone.left_center() + vec2(21., 0.), vec2(41., 29.));
@@ -570,13 +586,27 @@ impl Editor {
                         UV,
                         Color32::WHITE,
                     );
+                    let mut title=zone;
+                    if l.props.group.is_some(){title.max.x-=35.;}
+                    if l.props.effects.enabled(){
+                        title.max.x-=21.;
+                        icon(p,title.right_center()+vec2(10.,0.),ic::SPARKLE,16.,GREEN);
+                    }
                     label(
-                        &p.with_clip_rect(zone),
+                        &p.with_clip_rect(title),
                         zone.left_center() + vec2(52., 0.),
                         &l.props.name,
                         bold(13.),
                         if active { GREEN } else { SOFT },
                     );
+                    if let Some(group)=l.props.group{
+                        let badge=Rect::from_center_size(zone.right_center()-vec2(16.,0.),vec2(32.,24.));
+                        p.rect_filled(badge,4,if active{INK}else{BUTTON});
+                        center(p,badge.center(),&format!("G{group}"),bold(12.),GREEN);
+                        if ui.interact(badge,id.with("group"),Sense::click()).on_hover_text("Select group").clicked(){
+                            layer_pick=Some((idx,arrange::PickLayer::Group));
+                        }
+                    }
                     if has_mask {
                         let mask = ui
                             .interact(
@@ -602,6 +632,10 @@ impl Editor {
                     }
                 }
             });
+        if let Some((idx, how)) = layer_pick {
+            self.commit_text();
+            self.select_layer(idx, how);
+        }
         if let Some(idx) = mask_target {
             self.commit_text();
             self.doc.select(idx);

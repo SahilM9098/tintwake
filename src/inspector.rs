@@ -497,9 +497,39 @@ impl Editor {
 
 impl Editor {
     fn transform_options(&mut self, ui: &mut Ui) {
+        if self.arrange.free.is_some() {
+            self.free_options(ui);
+            return;
+        }
+        if let Some(index) = self.studio.effects_tab {
+            self.effect_options(ui, index);
+            return;
+        }
+        self.move_settings(ui);
+        let single = self.doc.stack().extra.is_empty();
+        let mut transform = false;
+        ui.columns(2, |cols| {
+            transform = wide(&mut cols[0], ic::BOUNDING_BOX, "Transform", Kind::Solid);
+            if wide(
+                &mut cols[1],
+                ic::SPARKLE,
+                "Effects",
+                if single { Kind::Solid } else { Kind::Disabled },
+            ) && self.writable()
+            {
+                self.studio.effects_tab = Some(0);
+            }
+        });
+        if transform {
+            self.begin_free();
+            return;
+        }
         let layer = self.doc.stack().selected();
         let [x, y] = layer.props.offset;
-        if layer.props.lettering.is_some() && wide(ui, ic::TEXT_T, "Edit text", Kind::Solid) {
+        if self.doc.stack().extra.is_empty()
+            && layer.props.lettering.is_some()
+            && wide(ui, ic::TEXT_T, "Edit text", Kind::Solid)
+        {
             self.edit_existing(self.doc.stack().active, None);
             return;
         }
@@ -515,21 +545,12 @@ impl Editor {
                         .suffix(" px"),
                 );
             }
-            if next != [x, y] && self.writable() {
+            if next != [x, y] && self.can_move() {
                 let mut stack = self.doc.stack().clone();
-                stack.selected_mut().props.offset = next;
+                stack.translate([next[0] - x, next[1] - y]);
                 self.doc.commit(stack, "Position", false);
             }
         });
-        slider(ui, "Scale (%)", &mut self.studio.transform[0], 1, 300, 100);
-        slider(
-            ui,
-            "Rotation (°)",
-            &mut self.studio.transform[1],
-            -180,
-            180,
-            0,
-        );
         let mut transform = None;
         ui.columns(2, |cols| {
             if wide(&mut cols[0], ic::FLIP_HORIZONTAL, "Flip X", Kind::Solid) {
@@ -539,32 +560,26 @@ impl Editor {
                 transform = Some(Transform::Flip);
             }
         });
-        let [scale, angle] = self.studio.transform;
-        if wide(
-            ui,
-            ic::CHECK,
-            "Apply transform",
-            if [scale, angle] == [100, 0] {
-                Kind::Disabled
-            } else {
-                Kind::Accent
-            },
-        ) {
-            transform = Some(Transform::Affine(scale as f32 / 100., angle as f32));
-        }
         if let Some(op) = transform
-            && self.writable()
+            && self.can_move()
         {
             let mut stack = self.doc.stack().clone();
             stack.transform(op, false);
-            self.doc.commit(stack, "Transform layer", false);
-            self.studio.transform = [100, 0];
+            self.doc.commit(stack, "Flip layers", false);
         }
         hint(
             ui,
-            "Drag to move. Scaling and rotation use the canvas center, clip at the edges and rasterize type.",
+            "Arrow keys move 1 px. Shift moves 10 px or constrains a drag. Hold Alt to bypass snapping.",
         );
         divider(ui);
+        if self.arrange.options.rulers
+            && !self.doc.stack().guides.is_empty()
+            && wide(ui, ic::RULER, "Clear guides", Kind::Solid)
+        {
+            let mut stack = self.doc.stack().clone();
+            stack.guides.clear();
+            self.doc.commit(stack, "Clear guides", false);
+        }
         if wide(ui, ic::FILE_IMAGE, "Place image as layer", Kind::Solid) {
             self.import_layer(ui.ctx());
         }

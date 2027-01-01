@@ -15,9 +15,21 @@ Launch Tintwake to explore a four-layer sample. Double-click the title with the 
 - **Retouch** with the clone stamp or healing brush. Click to sample, paint over the target, and Alt-click to pick a new source. Try this on a blank top layer. The tools sample the composite before global adjustments. The healing brush offsets sampled color using the local source and target tones.
 - **Adjust** exposure, contrast, highlights, shadows, saturation, warmth, tint, vignette, and a three-point tone curve. Inspect the RGB histogram and hold Space to compare with the initial image. Double-click a slider to reset it.
 
+## Moving and organizing layers
+
+Press **V** for the Move tool. Turn off **Auto-Select Layer** to keep your current layer active when you drag across other content. **Ctrl+Click** on the canvas picks a single layer, including a member of a group. With Auto-Select enabled, Tintwake checks unlocked, visible layers from the top down. Transparent pixels and fully masked areas let you reach underlying layers. Editable words can also be grabbed between their letters. The Type tool still selects text for editing.
+
+- **Select several layers** with Ctrl+Click in the Layers panel. Shift+Click selects a range. The bright bar marks the primary layer used for painting, blending and other individual edits.
+- **Group** the selection with Ctrl+G. Click a group badge such as **G1** or pick a grouped layer on the canvas to move its members together. Click a layer name to select it individually. Ctrl+Shift+G ungroups. Groups link layers for arranging and preserve stacking order. They are single-level and have no separate blending controls.
+- **Align** a single layer to the canvas or multiple layers to their shared bounds. The six alignment buttons use the visible content of each layer. Move with the arrow keys in 1 px steps or hold Shift for 10 px.
+- **Snap** to edges, centers and guides using the magnet button. Pink lines show the match. Shift constrains a drag to one axis. Alt temporarily bypasses snapping.
+- **Place guides** with Ctrl+R and drag from either ruler. With Move active, drag a guide to reposition it, drag it off the image to remove it, or double-click it. Hiding rulers also disables guide snapping. The Auto-Select, snap and ruler settings are saved under the user's configuration directory in `tintwake/move.json`.
+- **Free Transform** opens with Ctrl+T. Drag inside to move, drag one of eight handles to scale proportionally around the content center, or drag the round handle to rotate. Hold Shift to rotate in 15° steps. Enter applies the preview in one history step. Esc discards it. Scaling and rotation rasterize editable text. Use the normal text handles when you want to keep editing letters.
+- **Layer effects** are available under Move → Effects for one selected layer. Shadow, Stroke and Glow can be enabled together, adjusted individually and reset. They follow the masked pixels and stay editable in projects.
+
 ## Projects and exports
 
-**Ctrl+S** saves an editable `.twake` project. **Ctrl+Shift+S** saves another copy. A project contains the layer pixels, masks, visibility, lock state, blend settings, text properties, and global adjustments. Undo history and the active selection last for the current session. The format uses a versioned header, JSON metadata, and lossless PNG planes.
+**Ctrl+S** saves an editable `.twake` project. **Ctrl+Shift+S** saves another copy. A project contains the layer pixels, masks, visibility, lock state, blend settings, text properties, layer effects, groups, guides and global adjustments. Undo history and the active selection last for the current session. The format uses a versioned header, JSON metadata, and lossless PNG planes.
 
 **Ctrl+E** exports a flattened PNG, lossless WebP or JPEG. JPEG quality is adjustable and transparent areas render white. Exporting leaves the editable project unsaved. Apply any pending text, crop, or transform before saving or exporting.
 
@@ -37,6 +49,12 @@ Canvases are limited to 48 megapixels and 16,384 pixels per side, with a maximum
 | Marquee, lasso, magic wand | M, L, W |
 | Select all, invert selection, deselect, clear selected pixels | Ctrl+A, Ctrl+I, Ctrl+D or Esc, Delete |
 | Move, crop, resize | V, C, R |
+| Pick a single layer on the canvas | Ctrl+Click |
+| Toggle a layer or select a range in Layers | Ctrl+Click, Shift+Click |
+| Group, ungroup | Ctrl+G, Ctrl+Shift+G |
+| Free Transform, apply, cancel | Ctrl+T, Enter, Esc |
+| Toggle rulers and guides | Ctrl+R |
+| Nudge 1 or 10 pixels | Arrow keys, Shift+Arrow keys |
 | Paint, erase, sample color | B, E, I |
 | Decrease or increase brush size | [ or ] |
 | Clone, heal | S, J |

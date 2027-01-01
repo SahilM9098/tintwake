@@ -1,5 +1,8 @@
+mod arrange;
 mod canvas;
 mod fonts;
+mod free_transform;
+mod guides;
 mod picker;
 use picker::Pick;
 mod layers;
@@ -12,6 +15,7 @@ use image::{GrayImage, Luma, Rgba};
 use layers::{Layer, Stack, Transform};
 use studio::Studio;
 mod document;
+mod effects;
 mod engine;
 mod inspector;
 mod widgets;
@@ -179,6 +183,7 @@ impl Preview {
 struct Editor {
     studio: Studio,
     doc: Document,
+    arrange: arrange::Arrange,
     logo: TextureHandle,
     preview: Preview,
     original_texture: Option<TextureHandle>,
@@ -243,6 +248,7 @@ impl Editor {
             text_size: (doc.stack().dims().1 / 16).clamp(12, 100) as i16,
             doc,
             studio: Studio::default(),
+            arrange: Default::default(),
             logo,
             preview,
             original_texture: None,
@@ -271,13 +277,14 @@ impl Editor {
     }
 
     fn choose_tool(&mut self, tool: Tool) {
+        self.studio.effects_tab = None;
         self.text.clear();
         self.inline = None;
         self.studio.edit_type = false;
         self.tool = tool;
         self.stroke.clear();
         self.studio.pressure.clear();
-        self.studio.start_offset = None;
+        self.arrange.cancel();
         self.studio.transform = [100, 0];
         if !matches!(tool, Tool::Draw | Tool::Erase) {
             self.studio.mask = false;
@@ -447,8 +454,20 @@ impl Editor {
         if ctx.wants_keyboard_input() && matches!(self.tool, Tool::Resize | Tool::Move) {
             return;
         }
+        if self.arrange.free.is_some() {
+            if key(Key::Escape) {
+                self.choose_tool(Tool::Move);
+            } else if key(Key::Enter) {
+                self.commit_free();
+            } else if modifiers.command && key(Key::S) {
+                self.toast("Apply the transform first, or press Esc to cancel it.");
+            }
+            return;
+        }
         if modifiers.command {
-            if key(Key::N) {
+            if key(Key::T) {
+                self.begin_free();
+            } else if key(Key::N) {
                 self.dialog = Some(Dialog::New);
             } else if key(Key::S) {
                 self.save_project(ctx, modifiers.shift);
@@ -458,6 +477,11 @@ impl Editor {
                 let (w, h) = self.doc.stack().dims();
                 self.doc
                     .select_pixels(Some(GrayImage::from_pixel(w, h, Luma([255]))), "Select all");
+            } else if key(Key::G) {
+                self.group_layers(modifiers.shift);
+            } else if key(Key::R) {
+                self.arrange.options.rulers = !self.arrange.options.rulers;
+                self.save_options();
             } else if key(Key::J) {
                 self.layer_action(studio::Command::Duplicate);
             } else if key(Key::C) || key(Key::X) {
@@ -476,6 +500,19 @@ impl Editor {
             } else if key(Key::Z) {
                 self.jump(self.doc.cursor.saturating_sub(1));
             }
+        } else if self.tool == Tool::Move
+            && matches!(
+                pressed,
+                Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown
+            )
+        {
+            let step = if modifiers.shift { 10 } else { 1 };
+            self.nudge(match pressed {
+                Key::ArrowLeft => [-step, 0],
+                Key::ArrowRight => [step, 0],
+                Key::ArrowUp => [0, -step],
+                _ => [0, step],
+            });
         } else if key(Key::Delete) {
             self.clear_selection();
         } else if key(Key::OpenBracket) {
@@ -485,7 +522,9 @@ impl Editor {
         } else if key(Key::F1) {
             self.dialog = Some(Dialog::Keys);
         } else if key(Key::Escape) {
-            if !self.stroke.is_empty() {
+            if self.arrange.delta() != [0; 2] || self.arrange.guide_drag.is_some() {
+                self.arrange.cancel();
+            } else if !self.stroke.is_empty() {
                 self.stroke.clear();
                 self.studio.pressure.clear();
             } else if self.doc.current().selection.is_some()
@@ -771,10 +810,35 @@ impl Editor {
                 Dialog::Keys=>{
                     ui.heading("Keyboard shortcuts");
                     divider(ui);
-                    Grid::new("keys").spacing([22.,10.]).show(ui,|ui|{
-                        for (name,keys) in [("Open image","Ctrl + O"),("Save project / Save as","Ctrl + S / Ctrl + Shift + S"),("New / Export","Ctrl + N / Ctrl + E"),("Copy / Cut / Paste","Ctrl + C / X / V"),("Deselect / Invert","Ctrl + D / Ctrl + I"),("Duplicate layer","Ctrl + J"),("Brush size","[  /  ]"),("Undo / Redo","Ctrl + Z / Ctrl + Shift + Z"),("Show original","Hold Space"),("Zoom / Pan","Scroll / Middle drag"),("Fit / Actual size","0 / 1"),("Adjust / Crop / Resize","A / C / R"),("Draw / Erase / Text","B / E / T"),("History","H"),("Apply text or crop","Enter"),("Move tool","Esc")] {
-                            ui.label(name);ui.colored_label(GREEN,keys);ui.end_row();
-                        }
+                    ScrollArea::vertical().max_height((ctx.content_rect().height()-190.).max(170.)).show(ui,|ui|{
+                        Grid::new("keys").spacing([22.,9.]).show(ui,|ui|{
+                            for (name,keys) in [
+                                ("Open image","Ctrl + O"),
+                                ("Save project / Save as","Ctrl + S / Ctrl + Shift + S"),
+                                ("New / Export","Ctrl + N / Ctrl + E"),
+                                ("Undo / Redo","Ctrl + Z / Ctrl + Shift + Z"),
+                                ("Move / Free Transform","V / Ctrl + T"),
+                                ("Pick a layer on canvas","Ctrl + click"),
+                                ("Toggle / Range in Layers","Ctrl / Shift + click"),
+                                ("Group / Ungroup","Ctrl + G / Ctrl + Shift + G"),
+                                ("Rulers and guides","Ctrl + R"),
+                                ("Nudge 1 px / 10 px","Arrows / Shift + arrows"),
+                                ("Constrain / Bypass snap","Shift / Alt while dragging"),
+                                ("Duplicate layer","Ctrl + J"),
+                                ("Copy / Cut / Paste","Ctrl + C / X / V"),
+                                ("Deselect / Invert","Ctrl + D / Ctrl + I"),
+                                ("Brush size","[  /  ]"),
+                                ("Show original","Hold Space"),
+                                ("Zoom / Pan","Scroll / Middle drag"),
+                                ("Fit / Actual size","0 / 1"),
+                                ("Adjust / Crop / Resize","A / C / R"),
+                                ("Draw / Erase / Text","B / E / T"),
+                                ("History","H"),
+                                ("Apply / Cancel","Enter / Esc"),
+                            ] {
+                                ui.label(name);ui.colored_label(GREEN,keys);ui.end_row();
+                            }
+                        });
                     });
                     ui.add_space(12.);
                     close=wide(ui,"","Done",Kind::Solid);
@@ -811,7 +875,7 @@ impl Editor {
                         slider(ui,"Quality",&mut self.quality,1,100,92);
                         hint(ui,"Transparent areas will be filled with white.");
                     } else {hint(ui,"Lossless image with transparency.");}
-                    if self.studio.transform!=[100,0] {
+                    if self.arrange.free.is_some() {
                         hint(ui,"Apply the transform first to include it.");
                     } else if self.tool==Tool::Crop {
                         hint(ui,"Apply the crop first to export only the selection.");

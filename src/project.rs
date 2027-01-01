@@ -18,6 +18,8 @@ struct Header {
     width: u32,
     height: u32,
     active: usize,
+    #[serde(default)]
+    guides: Vec<crate::arrange::Guide>,
     grade: Grade,
     layers: Vec<(Properties, bool)>,
 }
@@ -46,6 +48,7 @@ pub fn save(rev: &Revision, path: &Path) -> Result<(), Problem> {
         height,
         grade: rev.grade,
         active: stack.active,
+        guides: stack.guides.clone(),
         layers: stack
             .layers
             .iter()
@@ -92,6 +95,10 @@ pub fn open(path: &Path) -> Result<Document, Problem> {
     let size = (meta.width, meta.height);
     if !Stack::fits(meta.layers.len(), size)
         || meta.active >= meta.layers.len()
+        || meta.guides.len() > 256
+        || meta.guides.iter().any(|g| {
+            g.axis > 1 || g.position < 0 || g.position as u32 > [meta.width, meta.height][g.axis]
+        })
         || meta.grade.values.iter().any(|v| !(-100..=100).contains(v))
         || meta.grade.curve.iter().any(|v| !(-64..=64).contains(v))
     {
@@ -121,7 +128,11 @@ pub fn open(path: &Path) -> Result<Document, Problem> {
                     .center
                     .iter()
                     .any(|v| !v.is_finite() || v.abs() > 100000.)
-        }) || props.mode >= MODES.len()
+        }) || !props.effects.valid()
+            || props
+                .group
+                .is_some_and(|id| id == 0 || id > crate::layers::MAX_LAYERS as u32 + 1)
+            || props.mode >= MODES.len()
             || !(0..=100).contains(&props.opacity)
             || props.offset.iter().any(|v| v.unsigned_abs() > 65536)
             || props.name.len() > 4096
@@ -140,6 +151,8 @@ pub fn open(path: &Path) -> Result<Document, Problem> {
         Stack {
             layers,
             active: meta.active,
+            extra: vec![],
+            guides: meta.guides,
         },
         meta.grade,
         None,
@@ -167,6 +180,13 @@ mod tests {
             center: [0.4, 0.7],
             color: [10, 20, 30],
         });
+        stack.guides.push(crate::arrange::Guide {
+            axis: 0,
+            position: 16,
+        });
+        for l in &mut stack.layers {
+            l.props.group = Some(3);
+        }
         let grade = Grade {
             curve: [12, 1, -16],
             values: [4; 8],
@@ -175,6 +195,14 @@ mod tests {
         save(doc.current(), &p).unwrap();
         let recovered = open(&p).unwrap();
         assert_eq!(recovered.current().grade, grade);
+        assert_eq!(recovered.stack().guides, doc.stack().guides);
+        assert!(
+            recovered
+                .stack()
+                .layers
+                .iter()
+                .all(|l| l.props.group == Some(3))
+        );
         assert_eq!(recovered.stack().selected().props.opacity, 73);
         assert_eq!(recovered.stack().selected().props.mode, 2);
         assert_eq!(

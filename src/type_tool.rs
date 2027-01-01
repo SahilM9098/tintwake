@@ -53,7 +53,7 @@ fn ink(s: &str, size: i16, name: &str) -> Rect {
     )
 }
 
-fn grips(r: Rect) -> [Pos2; 8] {
+pub fn grips(r: Rect) -> [Pos2; 8] {
     [
         r.left_top(),
         r.center_top(),
@@ -65,7 +65,7 @@ fn grips(r: Rect) -> [Pos2; 8] {
         r.left_center(),
     ]
 }
-fn cursor(i: usize) -> CursorIcon {
+pub fn cursor(i: usize) -> CursorIcon {
     match i {
         0 | 4 => CursorIcon::ResizeNwSe,
         2 | 6 => CursorIcon::ResizeNeSw,
@@ -295,7 +295,13 @@ impl Editor {
         let ctx = &ui.ctx().clone();
         let pointer = ctx.input(|i| i.pointer.interact_pos());
         let image_point = |pt: Pos2| ((pt - img.min) / scale).to_pos2();
+        if self.tool == Tool::Move
+            && (!self.doc.stack().extra.is_empty() || self.arrange.delta() != [0; 2])
+        {
+            return;
+        }
         if target.clicked_by(PointerButton::Primary)
+            && (self.tool == Tool::Text || target.double_clicked())
             && let Some(pt) = pointer
         {
             let typing = self.tool == Tool::Text;
@@ -303,9 +309,8 @@ impl Editor {
             if typing {
                 self.commit_text();
             }
-            if let Some(idx) = self.hit_text(img, pt) {
-                if typing || target.double_clicked() {
-                    let index = idx;
+            if let Some(index) = self.hit_text(img, pt) {
+                if typing || self.doc.stack().active == index {
                     let caret = self.type_geometry(index).and_then(|(at, _)| {
                         let info = self.doc.stack().layers[index].props.lettering.as_ref()?;
                         let galley = ui.painter().layout_no_wrap(
@@ -320,8 +325,6 @@ impl Editor {
                         )
                     });
                     self.edit_existing(index, caret);
-                } else {
-                    self.doc.select(idx);
                 }
             } else if typing && img.contains(pt) && self.room() {
                 self.choose_tool(Tool::Text);

@@ -160,7 +160,7 @@ impl Document {
         &self.current().stack
     }
     pub fn select(&mut self, i: usize) {
-        self.history[self.cursor].stack.active = i;
+        self.history[self.cursor].stack.select_one(i);
     }
     pub fn commit(&mut self, stack: Stack, label: &'static str, merge: bool) {
         let pixels = stack.composite();

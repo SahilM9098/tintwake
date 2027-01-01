@@ -34,6 +34,10 @@ pub struct TypeInfo {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Properties {
     #[serde(default)]
+    pub group: Option<u32>,
+    #[serde(default)]
+    pub effects: crate::effects::Effects,
+    #[serde(default)]
     pub lettering: Option<TypeInfo>,
     pub name: String,
     pub opacity: i16,
@@ -62,6 +66,8 @@ impl Layer {
                 locked: false,
                 offset: [0; 2],
                 lettering: None,
+                group: None,
+                effects: Default::default(),
             },
         }
     }
@@ -103,12 +109,16 @@ impl Layer {
 pub struct Stack {
     pub layers: Vec<Layer>,
     pub active: usize,
+    pub extra: Vec<usize>,
+    pub guides: Vec<crate::arrange::Guide>,
 }
 impl Stack {
     pub fn single(data: Arc<RgbaImage>) -> Self {
         Self {
             layers: vec![Layer::new("Background", data)],
             active: 0,
+            extra: vec![],
+            guides: vec![],
         }
     }
     pub fn selected(&self) -> &Layer {
@@ -127,6 +137,7 @@ impl Stack {
             && count as u64 * w as u64 * h as u64 <= MAX_STACK_PIXELS
     }
     pub fn insert(&mut self, layer: Layer) {
+        self.extra.clear();
         self.active += 1;
         self.layers.insert(self.active, layer);
     }
@@ -139,16 +150,17 @@ impl Stack {
         let Some(first) = visible.next() else {
             return Arc::new(RgbaImage::new(w, h));
         };
+        let first = first.rendered();
         let mut output =
             if first.props.opacity == 100 && first.mask.is_none() && first.props.offset == [0; 2] {
                 first.data.clone()
             } else {
                 let mut base = RgbaImage::new(w, h);
-                blend(&mut base, first);
+                blend(&mut base, &first);
                 Arc::new(base)
             };
         for layer in visible {
-            blend(Arc::make_mut(&mut output), layer);
+            blend(Arc::make_mut(&mut output), &layer.rendered());
         }
         output
     }
@@ -160,15 +172,21 @@ impl Stack {
         let pair = Self {
             layers: self.layers[i - 1..=i].to_vec(),
             active: 0,
+            extra: vec![],
+            guides: vec![],
         };
         let name = self.layers[i - 1].props.name.clone();
         self.layers.remove(i);
+        self.extra.clear();
         self.active -= 1;
         self.layers[i - 1] = Layer::new(name, pair.composite());
     }
     pub fn transform(&mut self, op: Transform, all: bool) {
+        if all {
+            self.transform_guides(op);
+        }
         for (i, layer) in self.layers.iter_mut().enumerate() {
-            if !all && i != self.active {
+            if !all && i != self.active && !self.extra.contains(&i) {
                 continue;
             }
             layer.align();
@@ -196,7 +214,12 @@ pub enum Transform {
     Right,
     Mirror,
     Flip,
-    Affine(f32, f32),
+    Affine {
+        scale: f32,
+        degrees: f32,
+        center: [f32; 2],
+        shift: [i32; 2],
+    },
 }
 impl Transform {
     fn apply(self, src: &RgbaImage) -> RgbaImage {
@@ -207,18 +230,23 @@ impl Transform {
             Self::Right => imageops::rotate90(src),
             Self::Mirror => imageops::flip_horizontal(src),
             Self::Flip => imageops::flip_vertical(src),
-            Self::Affine(scale, degrees) => {
+            Self::Affine {
+                scale,
+                degrees,
+                center,
+                shift,
+            } => {
                 let (w, h) = src.dimensions();
-                let (cx, cy) = ((w - 1) as f32 / 2., (h - 1) as f32 / 2.);
+                let [cx, cy] = center.map(|v| v - 0.5);
                 let (s, c) = degrees.to_radians().sin_cos();
                 let mut result = RgbaImage::new(w, h);
                 result
                     .par_chunks_mut(4 * w as usize)
                     .enumerate()
                     .for_each(|(y, line)| {
-                        let dy = (y as f32 - cy) / scale;
+                        let dy = (y as f32 - cy - shift[1] as f32) / scale;
                         for (x, p) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                            let dx = (x as f32 - cx) / scale;
+                            let dx = (x as f32 - cx - shift[0] as f32) / scale;
                             *p = sample(src, cx + c * dx + s * dy, cy - s * dx + c * dy).0;
                         }
                     });

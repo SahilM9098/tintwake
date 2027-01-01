@@ -32,7 +32,8 @@ impl Editor {
             .map(PathBuf::from);
         self.stroke.clear();
         self.studio.pressure.clear();
-        self.studio.start_offset = None;
+        self.arrange.cancel();
+        self.studio.transform = [100, 0];
         self.run(ctx, WAITING, move || {
             let mut dialog = rfd::FileDialog::new();
             if let Some(dir) = folder {
